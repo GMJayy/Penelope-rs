@@ -64,7 +64,12 @@ pub fn agent_source(
                 .replace("__CIPHER__", "");
         }
     }
-    body
+    // Assets may carry a UTF-8 BOM from editors; a BOM anywhere in an
+    // `exec()` payload is a Python SyntaxError on the target.
+    match body.strip_prefix('\u{feff}') {
+        Some(stripped) => stripped.to_string(),
+        None => body,
+    }
 }
 
 fn py_bytes_literal(bytes: &[u8]) -> String {
@@ -167,6 +172,52 @@ mod tests {
         let plain = agent_source("/bin/bash", "/bin/sh", 32768, true, None);
         assert!(plain.contains("ENCRYPTED = False"));
         assert!(!plain.contains("def enc_frame"));
+    }
+
+    #[test]
+    fn agent_source_has_no_bom() {
+        for (py3, crypto) in [
+            (true, None),
+            (false, None),
+            (true, Some(("pw", &[7u8; 16]))),
+        ] {
+            let source = agent_source("/bin/bash", "/bin/sh", 32768, py3, crypto);
+            assert!(
+                !source.starts_with('\u{feff}'),
+                "BOM in assembled agent source"
+            );
+            assert!(!source.contains('\u{feff}'), "BOM embedded in agent body");
+        }
+    }
+
+    #[test]
+    fn agent_source_compiles_with_python() {
+        // The real guard: the payload must be syntactically valid Python.
+        let python = match std::env::var("PENELOPE_TEST_PYTHON") {
+            Ok(p) if !p.is_empty() => p,
+            _ => match std::process::Command::new("python3")
+                .arg("--version")
+                .output()
+            {
+                Ok(o) if o.status.success() => "python3".to_string(),
+                _ => return,
+            },
+        };
+        for crypto in [None, Some(("pw", &[7u8; 16]))] {
+            let source = agent_source("/bin/bash", "/bin/sh", 32768, true, crypto);
+            let output = std::process::Command::new(&python)
+                .arg("-Wignore")
+                .arg("-c")
+                .arg(format!("compile({source:?}, 'agent', 'exec')"))
+                .output()
+                .expect("spawn python");
+            assert!(
+                output.status.success(),
+                "agent source failed to compile: {}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
     }
 
     #[test]

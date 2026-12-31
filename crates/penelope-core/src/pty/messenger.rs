@@ -1,4 +1,4 @@
-﻿//! Wire protocol used between the Rust host and the Python target agent.
+//! Wire protocol used between the Rust host and the Python target agent.
 //!
 //! Frame layout (all integers big-endian):
 //! `u16 length` (includes the 1-byte type), `u8 type`, payload.

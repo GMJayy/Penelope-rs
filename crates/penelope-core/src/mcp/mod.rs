@@ -445,6 +445,8 @@ impl App {
         }
         if conn.closing && conn.outbuf.is_empty() {
             let _ = self.poll.registry().deregister(&mut conn.stream);
+            self.tokens
+                .retain(|_, k| !matches!(k, TokenKind::McpConn(id) if *id == conn_id));
             return;
         }
         let wants_write = !conn.outbuf.is_empty();

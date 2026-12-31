@@ -1,4 +1,4 @@
-﻿//! Small shared helpers: terminal colors, quoting, formatting, randomness.
+//! Small shared helpers: terminal colors, quoting, formatting, randomness.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

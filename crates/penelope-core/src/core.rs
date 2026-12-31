@@ -96,6 +96,8 @@ pub struct PortForward {
 pub struct PortFwdConn {
     /// Client socket.
     pub socket: TcpStream,
+    /// Poll token of this connection (from alloc_token).
+    pub token: Token,
     /// Forwarding id this connection belongs to.
     pub fwd_id: u32,
     /// Session serving this connection.
@@ -240,17 +242,6 @@ impl App {
                     logger.debug(&format!("cannot enter raw mode: {e}"));
                 }
             }
-            #[cfg(unix)]
-            {
-                use std::os::fd::AsRawFd;
-                let fd = std::io::stdin().as_raw_fd();
-                let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
-                if flags >= 0 {
-                    unsafe {
-                        nix::libc::fcntl(fd, nix::libc::F_SETFL, flags | nix::libc::O_NONBLOCK);
-                    }
-                }
-            }
         }
         let mut app = App {
             options,
@@ -311,15 +302,11 @@ impl App {
 
     /// Register terminal input and signal flags.
     fn register_terminal_input(&mut self) {
+        // Unix: stdin is checked with poll(2) each loop iteration instead of
+        // mio. O_NONBLOCK on fd 0 would leak to stdout through the shared
+        // open file description and silently truncate large output.
         #[cfg(unix)]
-        {
-            use mio::unix::SourceFd;
-            let token = self.alloc_token(TokenKind::TerminalInput);
-            let _ = self
-                .poll
-                .registry()
-                .register(&mut SourceFd(&0), token, Interest::READABLE);
-        }
+        {}
         #[cfg(windows)]
         {
             use std::io::Read;
@@ -603,6 +590,15 @@ impl App {
 
     /// Called by a session when its boot sequence finishes.
     pub fn on_session_ready(&mut self, id: u32) {
+        // Clear the deferred flag first so this runs once per boot.
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if !session.pending_ready {
+                return;
+            }
+            session.pending_ready = false;
+        } else {
+            return;
+        }
         let Some(snapshot) = self.sessions.get(&id) else {
             return;
         };
@@ -702,12 +698,12 @@ impl App {
             return false;
         };
         let session_type = session.session_type;
-        let escape_key = if session_type == SessionType::Pty {
-            self.options.escape.key.clone()
-        } else if session_type == SessionType::Readline {
+        // Ctrl-C is forwarded to Raw shells (ISIG is off), so the detach key
+        // there is the configured escape key (F12 by default), like PTY.
+        let escape_key = if session_type == SessionType::Readline {
             "Ctrl-D".to_string()
         } else {
-            "Ctrl-C".to_string()
+            self.options.escape.key.clone()
         };
         let log_path = session.log.path().map(|p| p.display().to_string());
         let last_lines: Vec<u8> = session.last_lines.iter().copied().collect();
@@ -739,9 +735,7 @@ impl App {
         self.terminal.decoder.reset();
         self.write_attached_raw(&Self::replay_lines(&last_lines, self.options.attach_lines));
         if session_type == SessionType::Pty {
-            if let Some(session) = self.sessions.get_mut(&id) {
-                session.on_host_resize();
-            }
+            self.with_session(id, |_, session| session.on_host_resize());
         }
         true
     }
@@ -886,7 +880,13 @@ impl App {
                     session.write_interest = wants_write;
                 }
             }
+            // Fire deferred boot-completion hooks now that the session is
+            // back in the map (finish_boot runs while the session is taken).
+            let fire_ready = session.pending_ready;
             self.sessions.insert(id, session);
+            if fire_ready {
+                self.on_session_ready(id);
+            }
         }
     }
 
@@ -1127,9 +1127,7 @@ impl App {
             LineAction::Submit(line) => {
                 let _ = write!(std::io::stdout(), "\r\n");
                 let _ = std::io::stdout().flush();
-                if let Some(session) = self.sessions.get_mut(&id) {
-                    session.send_line(&line);
-                }
+                self.with_session(id, |_, session| session.send_line(&line));
             }
             LineAction::Interrupt => {
                 // Clear the local line and interrupt the remote command.
@@ -1300,32 +1298,10 @@ impl App {
             self.redraw_prompt();
         }
         while self.running && !self.menu.stop {
-            let timeout = Some(Duration::from_millis(200));
-            if let Err(e) = self.poll.poll(&mut self.events, timeout) {
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    self.check_signals();
-                    continue;
-                }
-                return Err(Error::Other(format!("poll failed: {e}")));
-            }
-            let ready: Vec<(Token, bool, bool)> = self
-                .events
-                .iter()
-                .map(|e| (e.token(), e.is_readable(), e.is_writable()))
-                .collect();
-            for (token, readable, writable) in ready {
-                self.dispatch_token(token, readable, writable);
-                if !self.running {
-                    break;
-                }
-            }
-            self.check_signals();
-            self.drain_workers();
-            self.drain_windows_input();
-            self.tick_sessions();
-            if self.running && self.interactive && self.attached.is_none() {
-                // Keep signal/worker processing responsive without redrawing.
-            }
+            // step() is the single processing path: poll, dispatch, signals,
+            // workers, ticks, signal sampling, escape flush and stdin polling
+            // all run identically here and in tests.
+            self.step(Duration::from_millis(200));
         }
         Ok(())
     }
@@ -1347,8 +1323,28 @@ impl App {
         self.drain_workers();
         self.drain_windows_input();
         self.tick_sessions();
+        #[cfg(unix)]
+        if self.interactive && self.stdin_readable() {
+            self.read_unix_stdin();
+        }
         self.sample_signals();
         self.flush_stale_escape();
+    }
+
+    /// Non-blocking stdin readability check via poll(2) (no O_NONBLOCK, so
+    /// stdout keeps its blocking flag through the shared file description).
+    #[cfg(unix)]
+    fn stdin_readable(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let fd = std::io::stdin().as_raw_fd();
+        let mut pfd = [nix::poll::PollFd::new(
+            unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
+            nix::poll::PollFlags::POLLIN,
+        )];
+        matches!(
+            nix::poll::poll(&mut pfd, nix::poll::PollTimeout::ZERO),
+            Ok(n) if n > 0
+        )
     }
 
     /// Flush escape bytes held too long so keystrokes are never swallowed.
@@ -1363,7 +1359,10 @@ impl App {
         let data = std::mem::take(&mut self.terminal.escape_buf);
         if let Some(id) = self.attached {
             if !data.is_empty() {
-                self.with_session(id, |_, session| session.send_bytes(&data));
+                // send_terminal_input wraps PTY data in TLV frames and logs it.
+                self.with_session(id, |app, session| {
+                    session.send_terminal_input(app, &data, true);
+                });
             }
         }
     }
@@ -1373,10 +1372,10 @@ impl App {
             return;
         };
         match kind {
+            TokenKind::TerminalInput => {} // stdin is poll-driven on Unix
             TokenKind::Waker => {
                 self.drain_workers();
             }
-            TokenKind::TerminalInput => self.read_unix_stdin(),
             TokenKind::Listener(id) => {
                 if readable {
                     self.accept_on_listener(id);
@@ -1426,20 +1425,14 @@ impl App {
 
     #[cfg(unix)]
     fn read_unix_stdin(&mut self) {
+        // fd 0 is blocking (O_NONBLOCK would leak to stdout); poll() gatekeeps
+        // readability, so take a single read per iteration and drain the rest
+        // on subsequent loops.
         let mut buf = [0u8; 8192];
         let mut data = Vec::new();
-        loop {
-            match nix::unistd::read(std::io::stdin(), &mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    data.extend_from_slice(&buf[..n]);
-                    if n < buf.len() {
-                        break;
-                    }
-                }
-                Err(nix::errno::Errno::EAGAIN) => break,
-                Err(_) => break,
-            }
+        match nix::unistd::read(std::io::stdin(), &mut buf) {
+            Ok(n) if n > 0 => data.extend_from_slice(&buf[..n]),
+            _ => {}
         }
         if !data.is_empty() {
             // Hold back an incomplete UTF-8 sequence at the read boundary so
@@ -1481,9 +1474,7 @@ impl App {
         }
         if self.signals.winch.swap(false, Ordering::Relaxed) {
             if let Some(id) = self.attached {
-                if let Some(session) = self.sessions.get_mut(&id) {
-                    session.on_host_resize();
-                }
+                self.with_session(id, |_, session| session.on_host_resize());
             }
         }
         if self.signals.interrupt.swap(false, Ordering::Relaxed) {
@@ -1838,6 +1829,7 @@ impl App {
                 conn_id,
                 PortFwdConn {
                     socket,
+                    token,
                     fwd_id: fwd.id,
                     session_id,
                     stdin_id,
@@ -1901,7 +1893,7 @@ impl App {
                         self.close_portfwd_conn(conn_id);
                         self.with_session(session_id, |_, session| {
                             if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &[]) {
-                                session.send_bytes(&frame);
+                                session.send_tlv_frame(&frame);
                             }
                         });
                         return;
@@ -1911,7 +1903,7 @@ impl App {
                         self.with_session(session_id, |_, session| {
                             if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &data)
                             {
-                                session.send_bytes(&frame);
+                                session.send_tlv_frame(&frame);
                             }
                         });
                     }
@@ -1954,7 +1946,7 @@ impl App {
         if conn.write_interest == enable {
             return;
         }
-        let token = Token(conn_id as usize);
+        let token = conn.token;
         let interest = if enable {
             Interest::READABLE | Interest::WRITABLE
         } else {

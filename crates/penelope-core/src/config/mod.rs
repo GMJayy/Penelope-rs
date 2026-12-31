@@ -1,4 +1,4 @@
-﻿//! Configuration state: options, defaults and validation.
+//! Configuration state: options, defaults and validation.
 
 pub mod rc;
 pub mod set;

@@ -330,6 +330,10 @@ impl App {
         }
         if conn.is_closed() {
             let _ = self.poll.registry().deregister(&mut conn.stream);
+            let token = conn.token;
+            self.tokens
+                .retain(|_, k| !matches!(k, TokenKind::HttpConn(id) if *id == conn_id));
+            let _ = token;
         } else {
             let wants_write = !conn.outbuf.is_empty()
                 || matches!(conn.state, ConnState::Writing { .. } | ConnState::Closing);

@@ -415,6 +415,9 @@ pub struct Session {
     python_bin: Option<String>,
     /// True when a freshly connected session has not been upgraded yet.
     pub is_new: bool,
+    /// Set by finish_boot; `App::put_session` fires `on_session_ready` after
+    /// the session is back in the map (it is taken while booting).
+    pub pending_ready: bool,
     /// Standalone Python binary deployed on the target (if any).
     pub standalone_python: Option<String>,
     /// Detected target libc flavor (Linux): "glibc" or "musl".
@@ -508,6 +511,7 @@ impl Session {
             python_version: None,
             python_bin: None,
             is_new: true,
+            pending_ready: false,
             upgrade_attempted: false,
             standalone_python: None,
             libc: None,
@@ -756,6 +760,13 @@ impl Session {
             return;
         }
         if self.pending.is_some() {
+            // With -K the agent encrypts from its very first frame; decrypt
+            // through the deploy decoder (negotiates the mode) before the
+            // plaintext TLV scan.
+            let data: Vec<u8> = match self.pending_cipher.clone() {
+                Some(keys) => self.frame_decoder.feed(&keys, data).concat(),
+                None => data.to_vec(),
+            };
             if let Some(pending) = self.pending.as_mut() {
                 if pending.buffer.len() + data.len() > pending.max_capture {
                     pending.truncated = true;
@@ -764,7 +775,7 @@ impl Session {
                         .buffer
                         .extend_from_slice(&data[..take.min(data.len())]);
                 } else {
-                    pending.buffer.extend_from_slice(data);
+                    pending.buffer.extend_from_slice(&data);
                 }
             }
             self.check_pending(app);
@@ -1527,7 +1538,9 @@ impl Session {
         let Some(pending) = self.pending.as_ref() else {
             return false;
         };
-        // Find a complete SHELL frame anywhere in the buffer.
+        // Find a complete SHELL frame anywhere in the buffer. Incomplete
+        // header-shaped candidates do not stop the scan: a later position can
+        // still contain a complete frame.
         let buf = &pending.buffer;
         let mut found: Option<(usize, Frame)> = None;
         let mut pos = 0usize;
@@ -1543,15 +1556,8 @@ impl Session {
             }
             let total = 2 + len;
             if pos + total > buf.len() {
-                // A header-shaped candidate whose frame never completes while
-                // the buffer keeps growing is bogus; resync past it instead of
-                // waiting until the long timeout.
-                if buf.len() > pos + total + 65536 {
-                    pos += 1;
-                    continue;
-                }
-                // Incomplete candidate; wait for more data.
-                return false;
+                pos += 1;
+                continue;
             }
             let data = buf[pos + 3..pos + total].to_vec();
             found = Some((
@@ -1641,7 +1647,9 @@ impl Session {
             self.name,
             self.session_type.as_str()
         ));
-        app.on_session_ready(self.id);
+        // Deferred: this session is currently taken out of the sessions map,
+        // so the App must fire on_session_ready after put_session re-inserts.
+        self.pending_ready = true;
         self.drive_tasks(app);
     }
 
@@ -1880,8 +1888,10 @@ impl Session {
         self.upgrade_attempted = true;
         self.python_bin = self.bin("python3").or_else(|| self.bin("python"));
         if self.python_bin.is_some() {
-            self.boot_steps.push_front(BootStep::PythonVersion);
+            // push_front order matters: the last push runs first, so Done
+            // goes first to yield [PythonVersion, Done].
             self.boot_steps.push_front(BootStep::Done);
+            self.boot_steps.push_front(BootStep::PythonVersion);
             self.pending = None;
             self.agent_job = None;
             self.next_boot_step(app);
@@ -2930,9 +2940,9 @@ impl Session {
                 format!("mkdir -p {} && ", util::shell_quote(&parent))
             };
             format!(
-                "printf '%s' '{}' | base64 -d > {}{}",
-                b64,
+                "{}printf '%s' '{}' | base64 -d > {}",
                 mkdir,
+                b64,
                 util::shell_quote(&dest)
             )
         };

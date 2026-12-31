@@ -1,4 +1,4 @@
-﻿class Messenger:
+class Messenger:
 	SHELL = 1
 	RESIZE = 2
 	EXEC = 3

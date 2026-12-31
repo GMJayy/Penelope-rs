@@ -1,4 +1,4 @@
-﻿import os, sys, tty, pty, shlex, fcntl, errno, struct, signal, termios, select, threading
+import os, sys, tty, pty, shlex, fcntl, errno, struct, signal, termios, select, threading
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 normalize_path = lambda path: os.path.normpath(os.path.expandvars(os.path.expanduser(path)))

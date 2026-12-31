@@ -107,8 +107,9 @@ impl KeyDecoder {
             b'\t' => self.take_key(1, Key::Tab),
             0x1b => self.decode_escape(),
             b if b < 0x20 => {
-                // Other C0 controls are ignored.
-                DecodeResult::Key(Key::Unknown(vec![b]))
+                // Other C0 controls are ignored; the byte must still be
+                // consumed or the decode loop spins forever (Ctrl-Z/R/B/P).
+                self.take_key(1, Key::Unknown(vec![b]))
             }
             b if b < 0x80 => self.take_key(1, Key::Char(b as char)),
             _ => {
@@ -223,6 +224,17 @@ enum DecodeResult {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn c0_controls_do_not_spin() {
+        let mut dec = KeyDecoder::new();
+        // Ctrl-Z Ctrl-R Ctrl-B Ctrl-P: every byte must be consumed.
+        let keys = dec.feed(&[0x1a, 0x12, 0x02, 0x10, b'a']);
+        assert_eq!(keys.len(), 5, "every control byte must yield one event");
+        assert!(matches!(keys[0], Key::Unknown(_)));
+        assert!(matches!(keys[4], Key::Char('a')));
+        assert!(dec.buffer.is_empty(), "decoder buffer must be empty");
+    }
     use super::*;
 
     #[test]

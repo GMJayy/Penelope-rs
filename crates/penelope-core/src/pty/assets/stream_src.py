@@ -1,4 +1,4 @@
-﻿class Stream:
+class Stream:
 	def __init__(self, _id, _session=None):
 		self.id = _id
 		self.max_payload = Messenger.MAX_PAYLOAD - len(_id)

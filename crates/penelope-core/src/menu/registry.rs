@@ -63,6 +63,9 @@ impl CommandRegistry {
 
     /// Resolve a user token via exact name, alias, or unique prefix.
     pub fn resolve(&self, token: &str) -> Resolution {
+        if token.is_empty() {
+            return Resolution::NotFound;
+        }
         if let Some(spec) = self.specs.iter().find(|s| s.name == token) {
             return Resolution::Found(spec.name);
         }

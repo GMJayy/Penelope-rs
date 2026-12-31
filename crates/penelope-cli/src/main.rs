@@ -208,7 +208,9 @@ fn run_listener_mode(app: &mut App) -> u8 {
             Err(e) => app.logger.error(&format!("{e}")),
         }
     }
-    if app.listeners.is_empty() {
+    // 2.1: hostname listeners resolve async on the worker pool — wait for
+    // them instead of exiting when the map is still empty.
+    if app.listeners.is_empty() && app.pending_listeners() == 0 {
         return 1;
     }
     report_run(app)

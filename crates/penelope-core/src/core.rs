@@ -93,6 +93,11 @@ pub struct PortForward {
 }
 
 /// A local client connection of a port forwarding.
+/// Session outbuf backpressure threshold for portfwd reads.
+const MAX_PORTFWD_BACKPRESSURE: usize = 4 * 1024 * 1024;
+/// Local client outbuf cap (OOM guard).
+pub const MAX_PORTFWD_OUTBUF: usize = 8 * 1024 * 1024;
+
 pub struct PortFwdConn {
     /// Client socket.
     pub socket: TcpStream,
@@ -198,6 +203,8 @@ pub struct App {
     deferred_server_stops: Vec<(Instant, u32)>,
     /// Lazily built self-signed TLS server config.
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    /// DNS resolutions still pending on the worker pool.
+    pending_listeners: usize,
 }
 
 impl App {
@@ -285,6 +292,7 @@ impl App {
             last_signal_sample: None,
             deferred_server_stops: Vec::new(),
             tls_config: None,
+            pending_listeners: 0,
             signals,
         };
         if app.interactive {
@@ -407,21 +415,28 @@ impl App {
         let is_literal = translated.parse::<std::net::IpAddr>().is_ok();
         if !is_literal {
             let host_s = translated.clone();
+            self.pending_listeners += 1;
             let submitted = self.worker.submit(move || {
                 let resolved = crate::net::resolve_addr(&host_s, port);
-                Box::new(move |app: &mut App| match resolved {
-                    Ok(addr) => {
-                        let ip = addr.ip().to_string();
-                        if let Err(e) = app.add_listener(&ip, Some(port), jump.clone()) {
+                Box::new(move |app: &mut App| {
+                    app.pending_listeners = app.pending_listeners.saturating_sub(1);
+                    match resolved {
+                        Ok(addr) => {
+                            let ip = addr.ip().to_string();
+                            // 2.2: keep the tls flag through async resolution.
+                            if let Err(e) = app.add_listener_tls(&ip, Some(port), jump.clone(), tls)
+                            {
+                                app.logger.error(&format!("listener bind failed: {e}"));
+                            }
+                        }
+                        Err(e) => {
                             app.logger.error(&format!("listener bind failed: {e}"));
                         }
-                    }
-                    Err(e) => {
-                        app.logger.error(&format!("listener bind failed: {e}"));
                     }
                 })
             });
             if !submitted {
+                self.pending_listeners = self.pending_listeners.saturating_sub(1);
                 return Err(Error::Other("worker queue is full".to_string()));
             }
             return Ok(0);
@@ -992,6 +1007,11 @@ impl App {
         if was_ready {
             self.maintain_after_death(&host);
         }
+    }
+
+    /// Number of DNS resolutions still pending for listeners.
+    pub fn pending_listeners(&self) -> usize {
+        self.pending_listeners
     }
 
     /// Lazily generate the self-signed TLS server config.
@@ -1943,16 +1963,34 @@ impl App {
         } else {
             conn.outbuf.extend_from_slice(payload);
         }
+        // OOM guard: too much unread data -> drop the connection.
+        if conn.outbuf.len() > MAX_PORTFWD_OUTBUF {
+            self.close_portfwd_conn(conn_id);
+            return;
+        }
         self.register_portfwd_write(conn_id, true);
     }
 
-    /// Close a local client connection and notify the session stream.
+    /// Close a local client connection: clean the session's stream mappings
+    /// and signal EOF to the target so the relay exits.
     pub fn close_portfwd_conn(&mut self, conn_id: u64) {
         if let Some(mut conn) = self.portfwd_conns.remove(&conn_id) {
             let _ = self.poll.registry().deregister(&mut conn.socket);
             self.tokens
                 .retain(|_, k| !matches!(k, TokenKind::PortFwdConn(id) if *id == conn_id));
+            let session_id = conn.session_id;
+            let stdin_id = conn.stdin_id;
+            let outbuf_drained = conn.outbuf.is_empty();
             drop(conn);
+            self.with_session(session_id, |_, session| {
+                session
+                    .portfwd_streams
+                    .retain(|_, (cid, _)| *cid != conn_id);
+                if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &[]) {
+                    session.send_tlv_frame(&frame);
+                }
+            });
+            let _ = outbuf_drained;
         }
     }
 
@@ -1965,56 +2003,94 @@ impl App {
         let Some((fwd_id, session_id, stdin_id)) = fwd_info else {
             return;
         };
+        // 2.3: edge-triggered readiness — read in a loop until WouldBlock/EOF
+        // or the tunnel backpressure cap, or data is left unread forever.
         if readable {
             use std::io::Read as _;
-            let mut buf = vec![0u8; self.options.network_buffer_size];
-            match self.portfwd_conns.get_mut(&conn_id) {
-                Some(conn) => match conn.socket.read(&mut buf) {
-                    Ok(0) => {
-                        // Client closed: EOF (empty stream frame) to the target.
-                        self.close_portfwd_conn(conn_id);
+            loop {
+                let mut buf = vec![0u8; self.options.network_buffer_size];
+                let outcome = match self.portfwd_conns.get_mut(&conn_id) {
+                    Some(conn) => conn.socket.read(&mut buf).map(|n| (n, buf)),
+                    None => return,
+                };
+                match outcome {
+                    Ok((0, _data)) => {
+                        // Client closed: EOF (empty stream frame) to target.
                         self.with_session(session_id, |_, session| {
                             if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &[]) {
                                 session.send_tlv_frame(&frame);
                             }
                         });
+                        self.close_portfwd_conn(conn_id);
                         return;
                     }
-                    Ok(n) => {
-                        let data = buf[..n].to_vec();
+                    Ok((_, data)) => {
                         self.with_session(session_id, |_, session| {
                             if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &data)
                             {
                                 session.send_tlv_frame(&frame);
                             }
                         });
+                        // Backpressure: session outbuf too large -> stop
+                        // reading until it drains (readable interest remains,
+                        // the next event resumes).
+                        let congested = self
+                            .sessions
+                            .get(&session_id)
+                            .map(|s| s.outbuf.len() > MAX_PORTFWD_BACKPRESSURE)
+                            .unwrap_or(false);
+                        if congested {
+                            break;
+                        }
+                        // Single-shot non-blocking reads also end when the
+                        // socket would block; loop detects that via WouldBlock.
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => {
                         self.close_portfwd_conn(conn_id);
                         return;
                     }
-                },
-                None => return,
+                }
+                if !self.portfwd_conns.contains_key(&conn_id) {
+                    return;
+                }
             }
         }
+        // 2.4: writable loop until drained/WouldBlock; on EOF wait for the
+        // outbuf to drain before closing (half-close support).
         if writable {
             use std::io::Write as _;
             let mut finished = false;
             let mut closed = false;
             if let Some(conn) = self.portfwd_conns.get_mut(&conn_id) {
-                match conn.socket.write(&conn.outbuf) {
-                    Ok(n) => {
-                        conn.outbuf.drain(..n);
-                        finished = conn.outbuf.is_empty();
+                while !conn.outbuf.is_empty() {
+                    match conn.socket.write(&conn.outbuf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            conn.outbuf.drain(..n);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            closed = true;
+                            break;
+                        }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => closed = true,
                 }
+                finished = conn.outbuf.is_empty();
             }
             self.register_portfwd_write(conn_id, !finished);
             if closed {
                 self.close_portfwd_conn(conn_id);
+            } else if finished {
+                // Half-close: pending remote EOF flushes, then close.
+                let remote_done = self
+                    .portfwd_conns
+                    .get(&conn_id)
+                    .map(|c| c.remote_closed)
+                    .unwrap_or(false);
+                if remote_done {
+                    self.close_portfwd_conn(conn_id);
+                }
             }
         }
         let _ = fwd_id;

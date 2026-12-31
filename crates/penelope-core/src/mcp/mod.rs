@@ -19,7 +19,9 @@ pub const MAX_OUTPUT: usize = 10 * 1024 * 1024;
 /// Maximum header bytes for MCP requests.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Bounded output queue per MCP connection (4 MiB).
-const MAX_OUTBUF: usize = 4 * 1024 * 1024;
+// Must exceed MAX_OUTPUT plus HTTP header overhead, or large tool outputs
+// are silently dropped and MCP clients hang.
+const MAX_OUTBUF: usize = MAX_OUTPUT + 64 * 1024;
 
 /// Pending asynchronous MCP tool call.
 #[derive(Debug, Clone)]
@@ -564,8 +566,13 @@ impl App {
         };
         let text = message.to_string();
         conn.busy = false;
-        if conn.enqueue_http(200, Some(&text)) {
+        if !conn.enqueue_http(200, Some(&text)) {
+            // Response too large for the queue: never leave the client hung.
+            conn.busy = false;
             conn.closing = true;
+            let _ = conn.enqueue_http(500, Some("{\"error\":\"response too large\"}"));
+            self.logger
+                .error("MCP response exceeded the output queue; sending 500");
         }
         if !conn.flush_out() {
             conn.closing = true;

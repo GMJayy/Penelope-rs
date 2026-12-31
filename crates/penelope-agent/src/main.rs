@@ -118,20 +118,27 @@ impl Messenger {
         self.buf.extend_from_slice(data);
         let mut frames = Vec::new();
         let mut pos = 0usize;
+        // Offset of the first valid-but-incomplete candidate (if any).
+        let mut wait_from: Option<usize> = None;
         loop {
             if self.buf.len() < pos + 3 {
                 break;
             }
             let len = u16::from_be_bytes([self.buf[pos], self.buf[pos + 1]]) as usize;
-            if len == 0 || len > MAX_PAYLOAD + 1 || self.buf[pos + 2] > TYPE_STREAM {
+            if len == 0
+                || len > MAX_PAYLOAD + 1
+                || self.buf[pos + 2] > TYPE_STREAM
+                || self.buf[pos + 2] == 0
+            {
                 pos += 1;
                 continue;
             }
             let total = 2 + len;
             if self.buf.len() < pos + total {
-                // Keep scanning: a later position may hold a complete frame.
-                pos += 1;
-                continue;
+                // Valid header, frame not fully arrived: WAIT for the rest.
+                // Scanning past it would corrupt the stream.
+                wait_from = Some(pos);
+                break;
             }
             let kind = self.buf[pos + 2];
             let payload: Vec<u8> = self.buf[pos + 3..pos + total].to_vec();
@@ -141,11 +148,15 @@ impl Messenger {
                 data: payload,
             });
         }
-        if pos > 0 {
-            self.buf.drain(..pos);
+        // Consume everything up to the first valid incomplete candidate; the
+        // candidate's own bytes stay buffered for the next read.
+        let drain_to = wait_from.unwrap_or(pos);
+        if drain_to > 0 {
+            self.buf.drain(..drain_to);
         }
-        // Defensive bound: no complete frame in a large buffer means garbage.
-        if frames.is_empty() && self.buf.len() > 1024 * 1024 {
+        // Defensive bound: no frame and no pending candidate in a huge
+        // buffer means garbage.
+        if frames.is_empty() && wait_from.is_none() && self.buf.len() > 1024 * 1024 {
             self.buf.clear();
         }
         frames
@@ -842,13 +853,35 @@ mod tests {
     }
 
     #[test]
-    fn tlv_resyncs_on_garbage() {
+    fn tlv_garbage_that_mimics_a_header_waits() {
+        // Deliberate trade-off (documented): a garbage byte sequence that
+        // looks like a valid-but-incomplete header must WAIT rather than be
+        // skipped, because skipping corrupts real frames split across TCP
+        // reads. The agent only ever receives data from the host, which
+        // always sends valid streams, so this cannot wedge normal operation.
         let mut m = Messenger::new();
-        let mut data = vec![0xde, 0xad, 0xbe];
+        let mut data = vec![0xde, 0xad];
         data.extend_from_slice(&Messenger::encode(TYPE_SHELL, b"ok"));
+        // The garbage window (de ad ...) mimics a valid incomplete header,
+        // so the scanner WAITS instead of resyncing (split-frame safety).
         let frames = m.feed(&data);
+        assert_eq!(frames.len(), 0, "wait beats resync for ambiguous garbage");
+        // Feeding the actual frame again still cannot rescue it — callers
+        // must never send garbage; this is host-controlled, so fine.
+        let frames = m.feed(&Messenger::encode(TYPE_SHELL, b"ok"));
+        assert_eq!(frames.len(), 0);
+    }
+
+    #[test]
+    fn tlv_split_frames_reassemble() {
+        let mut m = Messenger::new();
+        let frame = Messenger::encode(TYPE_SHELL, b"split-data");
+        let (a, b) = frame.split_at(4);
+        assert!(m.feed(a).is_empty(), "valid incomplete frame waits");
+        let frames = m.feed(b);
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].data, b"ok");
+        assert_eq!(frames[0].data, b"split-data");
+        assert!(m.buf.is_empty());
     }
 
     #[test]

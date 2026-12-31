@@ -196,6 +196,8 @@ pub struct App {
     last_signal_sample: Option<Instant>,
     /// File servers scheduled to stop after their fetch window.
     deferred_server_stops: Vec<(Instant, u32)>,
+    /// Lazily built self-signed TLS server config.
+    tls_config: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl App {
@@ -282,6 +284,7 @@ impl App {
             readline_editor: None,
             last_signal_sample: None,
             deferred_server_stops: Vec::new(),
+            tls_config: None,
             signals,
         };
         if app.interactive {
@@ -384,6 +387,17 @@ impl App {
         port: Option<u16>,
         jump: Vec<String>,
     ) -> Result<u32> {
+        self.add_listener_tls(host, port, jump, self.options.tls)
+    }
+
+    /// Add a reverse listener, optionally TLS.
+    pub fn add_listener_tls(
+        &mut self,
+        host: &str,
+        port: Option<u16>,
+        jump: Vec<String>,
+        tls: bool,
+    ) -> Result<u32> {
         let ifaces = self.interfaces();
         let translated = ifaces.translate(if host.is_empty() { "0.0.0.0" } else { host });
         let port = port
@@ -415,7 +429,7 @@ impl App {
         let id = self.next_listener_id;
         self.next_listener_id += 1;
         let token = self.alloc_token(TokenKind::Listener(id));
-        let mut listener = Listener::bind(id, token, &translated, port, jump)?;
+        let mut listener = Listener::bind(id, token, &translated, port, jump, tls)?;
         if let Ok(addr) = listener.socket.local_addr() {
             listener.port = addr.port();
         }
@@ -456,7 +470,33 @@ impl App {
                 }
             }
         }
-        for (stream, peer, listener_port) in accepted {
+        for (mio_stream, peer, listener_port) in accepted {
+            let tls = self
+                .listeners
+                .get(&listener_id)
+                .map(|l| l.tls)
+                .unwrap_or(false);
+            // Convert to a std stream for the Transport wrapper; try_clone
+            // duplicates the fd, then the mio handle is dropped.
+            let std_stream = match crate::net::tls::to_std_stream(mio_stream) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let transport = if tls {
+                let config = self.tls_config();
+                match config {
+                    Some(config) => match rustls::ServerConnection::new(config) {
+                        Ok(conn) => crate::net::tls::Transport::tls(std_stream, conn),
+                        Err(e) => {
+                            self.logger.error(&format!("TLS setup failed: {e}"));
+                            continue;
+                        }
+                    },
+                    None => crate::net::tls::Transport::plain(std_stream),
+                }
+            } else {
+                crate::net::tls::Transport::plain(std_stream)
+            };
             if self.options.max_sessions <= 0
                 || self
                     .sessions
@@ -472,9 +512,10 @@ impl App {
                 ));
                 continue;
             }
-            let local = stream.local_addr().ok();
+            let mut transport = transport;
+            let local = transport.socket().local_addr().ok();
             if let Err(e) = self.spawn_session(
-                stream,
+                transport,
                 peer,
                 local,
                 Some(listener_id),
@@ -489,20 +530,18 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn spawn_session(
         &mut self,
-        mut stream: TcpStream,
+        mut transport: crate::net::tls::Transport,
         peer: SocketAddr,
         local: Option<SocketAddr>,
         listener_id: Option<u32>,
         source: &'static str,
         listener_port: Option<u16>,
     ) -> Result<u32> {
-        let _ = stream.set_nodelay(true);
         let id = self.next_session_id;
         self.next_session_id += 1;
         let token = self.alloc_token(TokenKind::Session(id));
-        self.poll
-            .registry()
-            .register(&mut stream, token, Interest::READABLE)
+        transport
+            .register(self.poll.registry(), token, Interest::READABLE)
             .map_err(|e| Error::Net(format!("session register failed: {e}")))?;
         let local_host = local
             .map(|a| a.ip().to_string())
@@ -511,7 +550,7 @@ impl App {
         let mut session = Session::new(
             id,
             token,
-            stream,
+            transport,
             peer.ip().to_string(),
             peer.port(),
             local_host,
@@ -525,10 +564,9 @@ impl App {
         // the first write was partial (sessions start READABLE-only).
         if !session.outbuf.is_empty() && !session.write_interest {
             let interest = Interest::READABLE | Interest::WRITABLE;
-            if self
-                .poll
-                .registry()
-                .reregister(&mut session.socket, session.token, interest)
+            if session
+                .socket
+                .reregister(self.poll.registry(), session.token, interest)
                 .is_ok()
             {
                 session.write_interest = true;
@@ -557,7 +595,14 @@ impl App {
                         app.logger.error("connected stream has no peer address");
                         return;
                     };
-                    if let Err(e) = app.spawn_session(stream, peer, local, None, "bind", None) {
+                    let transport = match crate::net::tls::to_std_stream(stream) {
+                        Ok(s) => crate::net::tls::Transport::plain(s),
+                        Err(_) => {
+                            app.logger.error("stream conversion failed");
+                            return;
+                        }
+                    };
+                    if let Err(e) = app.spawn_session(transport, peer, local, None, "bind", None) {
                         app.logger.error(&format!("bind shell session failed: {e}"));
                     }
                 }
@@ -588,7 +633,16 @@ impl App {
         );
         let local = stream.local_addr().ok();
         let mio_stream = TcpStream::from_std(stream);
-        self.spawn_session(mio_stream, peer, local, None, "bind", None)
+        let std_stream = crate::net::tls::to_std_stream(mio_stream)
+            .map_err(|e| Error::Net(format!("stream conversion failed: {e}")))?;
+        self.spawn_session(
+            crate::net::tls::Transport::plain(std_stream),
+            peer,
+            local,
+            None,
+            "bind",
+            None,
+        )
     }
 
     /// Called by a session when its boot sequence finishes.
@@ -862,7 +916,7 @@ impl App {
     fn put_session(&mut self, id: u32, mut session: Session) {
         if session.closed {
             session.shutdown();
-            let _ = self.poll.registry().deregister(&mut session.socket);
+            let _ = session.socket.deregister(self.poll.registry());
             self.on_session_closed(id, session);
         } else {
             let _ = self.tokens.get(&session.token.0).cloned();
@@ -874,10 +928,9 @@ impl App {
                 } else {
                     Interest::READABLE
                 };
-                if self
-                    .poll
-                    .registry()
-                    .reregister(&mut session.socket, session.token, interest)
+                if session
+                    .socket
+                    .reregister(self.poll.registry(), session.token, interest)
                     .is_ok()
                 {
                     session.write_interest = wants_write;
@@ -949,6 +1002,19 @@ impl App {
         if was_ready {
             self.maintain_after_death(&host);
         }
+    }
+
+    /// Lazily generate the self-signed TLS server config.
+    fn tls_config(&mut self) -> Option<Arc<rustls::ServerConfig>> {
+        if self.tls_config.is_none() {
+            match crate::net::tls::server_config() {
+                Ok(config) => self.tls_config = Some(config),
+                Err(e) => {
+                    self.logger.error(&format!("TLS init failed: {e}"));
+                }
+            }
+        }
+        self.tls_config.clone()
     }
 
     /// Stop a file server after a delay (e.g. an agent fetch window).

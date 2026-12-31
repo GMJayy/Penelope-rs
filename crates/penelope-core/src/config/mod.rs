@@ -46,6 +46,8 @@ pub struct Options {
     pub no_disk: bool,
     /// Optional passphrase for encrypted agent frames (-K/--key).
     pub key: Option<String>,
+    /// Run reverse listeners as TLS (R3 reverse-TLS transport).
+    pub tls: bool,
     /// Disable timestamps in logs.
     pub no_timestamps: bool,
     /// Disable colors in log timestamps.
@@ -236,6 +238,7 @@ impl Options {
             no_log: false,
             no_disk,
             key: None,
+            tls: false,
             no_timestamps: false,
             no_colored_timestamps: false,
             max_maintain: 5,

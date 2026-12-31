@@ -2,11 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
-use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mio::net::TcpStream;
 use mio::Token;
 
 use crate::config::Options;
@@ -321,7 +319,7 @@ pub struct Session {
     /// Event loop token.
     pub token: Token,
     /// Non-blocking socket.
-    pub socket: TcpStream,
+    pub socket: crate::net::tls::Transport,
     /// Peer IP.
     pub peer_ip: String,
     /// Peer port.
@@ -451,7 +449,7 @@ impl Session {
     pub fn new(
         id: u32,
         token: Token,
-        socket: TcpStream,
+        socket: crate::net::tls::Transport,
         peer_ip: String,
         peer_port: u16,
         local_host: String,
@@ -537,7 +535,6 @@ impl Session {
     /// Sample kernel TCP metrics (Linux TCP_INFO): (rtt_ms, jitter_ms, retransmits).
     #[cfg(target_os = "linux")]
     pub fn tcp_signal(&self) -> Option<(f64, f64, u32)> {
-        use std::os::fd::AsRawFd;
         let fd = self.socket.as_raw_fd();
         let mut info: nix::libc::tcp_info = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<nix::libc::tcp_info>() as u32;
@@ -723,7 +720,7 @@ impl Session {
     pub fn on_readable(&mut self, app: &mut App) {
         let mut buf = vec![0u8; app.options.network_buffer_size.max(1024)];
         loop {
-            match std::io::Read::read(&mut self.socket, &mut buf) {
+            match self.socket.read(&mut buf) {
                 Ok(0) => {
                     self.closed = true;
                     break;
@@ -3584,7 +3581,7 @@ impl Session {
 
     pub fn shutdown(&mut self) {
         self.closed = true;
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.socket.shutdown();
     }
 
     /// Send a raw command line for the menu `cd` handling.

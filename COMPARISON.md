@@ -88,12 +88,12 @@ Status markers: `[=]` parity reached, `[~]` partial, `[ ]` gap.
 - **R2 — Channel generalization**: promote TLV streams to generic numbered
   channels (interactive processes, sockets, files) like Meterpreter's channel
   system; `portfwd` and future SOCKS/remote-portfwd reuse them.
-- **R3 — Transport diversity (NEXT)**: reverse_https transport. Plan: a
-  `Transport` abstraction over the session socket (plain mio stream or
-  rustls-driven TLS with manual `read_tls`/`process_new_packets` so mio
-  readiness still works), a self-signed cert generated at startup (rcgen),
-  a `--tls` listener flag, and an `ssl.wrap_socket` branch in the Python
-  agent deploy. reverse_tcp stays the default; TLS is opt-in per listener.
+- **R3 — Transport diversity**: implemented for staged agents. `--tls`
+  listeners run rustls server-side over a hand-driven `Transport` (mio
+  readiness preserved), with a self-signed certificate generated at startup;
+  `deploy-agent` stages the native agent with a TLS client. The Python
+  in-band agent stays plaintext by design (its channel is the victim's
+  shell); HTTPS proxy-traversal transports and DNS remain future work.
 - **R4 — Structured FS + process APIs**: `ls -l` metadata, `download/upload`
   progress bars, `ps` with pid/user/arch, `kill pid` through standardized
   agent calls instead of parsing shell output.

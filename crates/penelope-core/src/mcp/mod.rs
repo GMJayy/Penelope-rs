@@ -952,7 +952,7 @@ impl App {
             session.fail_pending_mcp(self);
             let was_ready = session.ready();
             let host = session.name.clone();
-            let _ = self.poll.registry().deregister(&mut session.socket);
+            let _ = session.socket.deregister(self.poll.registry());
             session.shutdown();
             if self.attached == Some(id) {
                 self.attached = None;

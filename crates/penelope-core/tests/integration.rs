@@ -480,3 +480,132 @@ fn native_agent_adopts_without_probes() {
     );
     drop(t);
 }
+
+/// A --tls reverse listener completes the rustls handshake with a native
+/// agent client and adopts it through the PENAGENT1 banner.
+#[test]
+fn tls_listener_adopts_native_agent() {
+    let mut app = App::new(test_options()).expect("app");
+    let port = free_port();
+    app.add_listener_tls("127.0.0.1", Some(port), vec![], true)
+        .expect("tls listener");
+
+    let t = std::thread::spawn(move || {
+        let sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        // Minimal rustls client accepting the self-signed server cert.
+        #[derive(Debug)]
+        struct NoVerify;
+        impl rustls::client::danger::ServerCertVerifier for NoVerify {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &rustls::pki_types::CertificateDer,
+                _intermediates: &[rustls::pki_types::CertificateDer],
+                _server_name: &rustls::pki_types::ServerName,
+                _ocsp_response: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _m: &[u8],
+                _c: &rustls::pki_types::CertificateDer,
+                _d: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _m: &[u8],
+                _c: &rustls::pki_types::CertificateDer,
+                _d: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                vec![
+                    rustls::SignatureScheme::RSA_PKCS1_SHA256,
+                    rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                    rustls::SignatureScheme::ED25519,
+                ]
+            }
+        }
+        #[allow(deprecated)]
+        let config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
+            .with_no_client_auth();
+        let server_name =
+            "penelope.local"
+                .try_into()
+                .unwrap_or(rustls::pki_types::ServerName::IpAddress(
+                    rustls::pki_types::IpAddr::from(std::net::IpAddr::V4(
+                        std::net::Ipv4Addr::LOCALHOST,
+                    )),
+                ));
+        let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+            .expect("client conn");
+        let mut sock = sock;
+        // Handshake (blocking; the server drives it from the event loop).
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while conn.is_handshaking() {
+            if Instant::now() > deadline {
+                panic!("tls handshake timeout");
+            }
+            if conn.wants_write() {
+                conn.write_tls(&mut sock).expect("write_tls");
+                continue;
+            }
+            if conn.wants_read() {
+                match conn.read_tls(&mut sock) {
+                    Ok(0) => panic!("tls handshake eof"),
+                    Ok(_) => {
+                        conn.process_new_packets().expect("process");
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("read_tls: {e}"),
+                }
+            }
+        }
+        // Send the native agent handshake over TLS.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PENAGENT1");
+        out.extend_from_slice(
+            &penelope_core::pty::messenger::shell_frame(b"tls-agent$ ").expect("frame"),
+        );
+        conn.writer().write_all(&out).expect("app write");
+        while conn.wants_write() {
+            conn.write_tls(&mut sock).expect("flush");
+        }
+        let mut buf = [0u8; 256];
+        let _ = sock.read(&mut buf);
+    });
+
+    step_until(
+        &mut app,
+        |app| {
+            app.sessions
+                .values()
+                .any(|s| s.ready() && s.agent && s.native_agent)
+        },
+        Duration::from_secs(8),
+    );
+    let session = app
+        .sessions
+        .values()
+        .find(|s| s.native_agent && s.ready())
+        .expect("adopted tls session");
+    assert_eq!(session.prompt, b"tls-agent$ ");
+    let id = session.id;
+    app.kill_session_by_id(id);
+    step_until(
+        &mut app,
+        |app| app.sessions.is_empty(),
+        Duration::from_secs(5),
+    );
+    drop(t);
+}

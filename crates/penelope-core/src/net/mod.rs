@@ -1,5 +1,7 @@
 //! Network helpers: reverse listeners, bind connections, jump endpoints and SSH.
 
+pub mod tls;
+
 use std::net::{SocketAddr, TcpListener as StdTcpListener, ToSocketAddrs};
 use std::time::Duration;
 
@@ -18,6 +20,8 @@ pub struct Listener {
     pub host: String,
     /// Bound port.
     pub port: u16,
+    /// Whether accepted connections perform a TLS handshake.
+    pub tls: bool,
     /// Jump endpoint strings.
     pub jump: Vec<String>,
     /// Event loop token.
@@ -28,7 +32,14 @@ pub struct Listener {
 
 impl Listener {
     /// Bind a new listener on `host:port`.
-    pub fn bind(id: u32, token: Token, host: &str, port: u16, jump: Vec<String>) -> Result<Self> {
+    pub fn bind(
+        id: u32,
+        token: Token,
+        host: &str,
+        port: u16,
+        jump: Vec<String>,
+        tls: bool,
+    ) -> Result<Self> {
         let addr = resolve_addr(host, port)?;
         let socket = socket2::Socket::new(
             socket2::Domain::for_address(addr),
@@ -52,6 +63,7 @@ impl Listener {
             id,
             host: host.to_string(),
             port,
+            tls,
             jump,
             token,
             socket: listener,
@@ -196,7 +208,8 @@ mod tests {
 
     #[test]
     fn bind_listener_on_free_port() {
-        let listener = Listener::bind(1, Token(0), "127.0.0.1", 0, Vec::new()).expect("bind");
+        let listener =
+            Listener::bind(1, Token(0), "127.0.0.1", 0, Vec::new(), false).expect("bind");
         assert_eq!(listener.host, "127.0.0.1");
     }
 

@@ -455,8 +455,9 @@ pub fn cmd_deploy_agent(app: &mut App, args: &str) -> bool {
         "/tmp/.pa_{}",
         crate::util::rand_alpha(6).unwrap_or_default()
     );
+    let tls_arg = if app.options.tls { " --tls" } else { "" };
     let cmd = format!(
-        "(curl -s -o {temp} $URL || wget -q -O {temp} $URL) && chmod +x {temp} && (setsid {temp} {host} {port}{key_arg}{salt_arg} >/dev/null 2>&1 &) && rm -f {temp}",
+        "(curl -s -o {temp} $URL || wget -q -O {temp} $URL) && chmod +x {temp} && (setsid {temp} {host} {port}{tls_arg}{key_arg}{salt_arg} >/dev/null 2>&1 &) && rm -f {temp}",
     );
     // Serve the binary; rewrite $URL with the real location.
     let mut served: Option<(String, u32)> = None;

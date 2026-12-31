@@ -26,7 +26,11 @@ pub fn cmd_listeners(app: &mut App, args: &str) -> bool {
                 .map(|l| {
                     vec![
                         l.id.to_string(),
-                        "TCPListener".to_string(),
+                        if l.tls {
+                            "TLSListener".to_string()
+                        } else {
+                            "TCPListener".to_string()
+                        },
                         l.host.clone(),
                         l.port.to_string(),
                     ]
@@ -43,9 +47,15 @@ pub fn cmd_listeners(app: &mut App, args: &str) -> bool {
             let mut ports = format!("{}", app.options.default_listener_port);
             let mut listener_type = "tcp".to_string();
             let mut jumps: Vec<String> = Vec::new();
+            let mut tls = false;
             let mut index = 1;
             while index < tokens.len() {
                 match tokens[index].as_str() {
+                    "--tls" => {
+                        tls = true;
+                        index += 1;
+                        continue;
+                    }
                     "-i" | "--interface" => {
                         if let Some(value) = tokens.get(index + 1) {
                             interface = value.clone();
@@ -91,7 +101,7 @@ pub fn cmd_listeners(app: &mut App, args: &str) -> bool {
                 }
             };
             for port in parsed_ports {
-                match app.add_listener(&interface, port, jumps.clone()) {
+                match app.add_listener_tls(&interface, port, jumps.clone(), tls) {
                     Ok(_) => {}
                     Err(e) => app.logger.error(&format!("{e}")),
                 }

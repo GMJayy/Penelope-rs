@@ -18,6 +18,23 @@ This Rust port is a derivative work and is licensed under the same terms.
 This port mirrors the behavior of version 0.21.13, the version of the Python
 project used as the functional baseline.
 
+## TLS transport
+
+```bash
+penelope --tls            # every reverse listener speaks TLS
+# or per listener:
+listeners add -p 4444 --tls
+```
+
+TLS listeners generate a self-signed certificate at startup and terminate
+rustls server-side. Callbacks must speak TLS from the first byte, so this
+transport is for **staged agents** (the `penelope-agent` binary via
+`deploy-agent`, which detects `--tls` and connects with a TLS client that
+accepts the handler's self-signed certificate). In-band Python agents keep
+using plaintext listeners: their traffic rides the victim's own shell channel
+and cannot be upgraded to TLS in place.
+
+## Native staged agent
 ## Native staged agent
 
 ```bash

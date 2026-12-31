@@ -478,10 +478,8 @@ impl App {
                 .unwrap_or(false);
             // Convert to a std stream for the Transport wrapper; try_clone
             // duplicates the fd, then the mio handle is dropped.
-            let std_stream = match crate::net::tls::to_std_stream(mio_stream) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
+            // Transport holds the mio stream directly (cross-platform).
+            let std_stream = mio_stream;
             let transport = if tls {
                 let config = self.tls_config();
                 match config {
@@ -595,13 +593,7 @@ impl App {
                         app.logger.error("connected stream has no peer address");
                         return;
                     };
-                    let transport = match crate::net::tls::to_std_stream(stream) {
-                        Ok(s) => crate::net::tls::Transport::plain(s),
-                        Err(_) => {
-                            app.logger.error("stream conversion failed");
-                            return;
-                        }
-                    };
+                    let transport = crate::net::tls::Transport::plain(stream);
                     if let Err(e) = app.spawn_session(transport, peer, local, None, "bind", None) {
                         app.logger.error(&format!("bind shell session failed: {e}"));
                     }
@@ -633,10 +625,8 @@ impl App {
         );
         let local = stream.local_addr().ok();
         let mio_stream = TcpStream::from_std(stream);
-        let std_stream = crate::net::tls::to_std_stream(mio_stream)
-            .map_err(|e| Error::Net(format!("stream conversion failed: {e}")))?;
         self.spawn_session(
-            crate::net::tls::Transport::plain(std_stream),
+            crate::net::tls::Transport::plain(mio_stream),
             peer,
             local,
             None,
@@ -921,7 +911,7 @@ impl App {
         } else {
             let _ = self.tokens.get(&session.token.0).cloned();
             // Ensure readable interest plus writable interest when needed.
-            let wants_write = !session.outbuf.is_empty();
+            let wants_write = !session.outbuf.is_empty() || session.socket.wants_write();
             if wants_write != session.write_interest {
                 let interest = if wants_write {
                     Interest::READABLE | Interest::WRITABLE
@@ -1500,6 +1490,7 @@ impl App {
                 session.on_readable(self);
             }
             if writable && !session.closed {
+                let _ = session.socket.flush_tls();
                 session.flush_outbuf();
             }
             session.pump_upload_stream();

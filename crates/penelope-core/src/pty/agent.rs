@@ -48,11 +48,12 @@ pub fn agent_source(
         .replace("__EXEC__", exec_body);
     match crypto {
         Some((pass, salt)) => {
-            let cipher = format!(
-                "{}\nSALT = {}\nPASS = {}\nENC_KEY = _sha(b'penelope-enc-v1' + SALT + PASS)\nMAC_KEY = _sha(b'penelope-mac-v1' + SALT + PASS)\n",
-                crate::crypto::python_cipher_src(),
-                py_bytes_literal(salt),
-                py_bytes_literal(pass.as_bytes()),
+            // python_cipher_src defines SALT/PASS first and derives
+            // ENC_KEY/MAC_KEY with PBKDF2 exactly like the host KeySet; do
+            // not override them here.
+            let cipher = crate::crypto::python_cipher_src(
+                &py_bytes_literal(salt),
+                &py_bytes_literal(pass.as_bytes()),
             );
             body = body
                 .replace("__ENCRYPTED__", "True")
@@ -168,7 +169,12 @@ mod tests {
         assert!(source.contains("def enc_frame"));
         assert!(source.contains("ENC_KEY"));
         assert_eq!(source.matches("class Messenger:").count(), 1);
-        assert!(source.find("def _sha(") < source.find("ENC_KEY = _sha("));
+        // SALT/PASS precede the KDF, and ENC_KEY comes from PBKDF2 (no
+        // single-round SHA-256 override).
+        assert!(
+            source.find("SALT = b'").unwrap() < source.find("ENC_KEY = _derived[:32]").unwrap()
+        );
+        assert!(!source.contains("ENC_KEY = _sha(b'penelope-enc-v1'"));
         let plain = agent_source("/bin/bash", "/bin/sh", 32768, true, None);
         assert!(plain.contains("ENCRYPTED = False"));
         assert!(!plain.contains("def enc_frame"));

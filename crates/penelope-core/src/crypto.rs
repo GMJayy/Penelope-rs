@@ -69,6 +69,14 @@ impl KeySet {
         Self { enc_key, mac_key }
     }
 
+    /// Hex of `enc_key || mac_key`, for parity tests against a python oracle.
+    pub fn aead_hex(&self) -> String {
+        let mut all = [0u8; 64];
+        all[..32].copy_from_slice(&self.enc_key);
+        all[32..].copy_from_slice(&self.mac_key);
+        all.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Build a one-direction cipher in `mode`.
     pub fn cipher(&self, mode: Mode) -> Cipher {
         Cipher {
@@ -261,20 +269,28 @@ impl FrameDecoder {
 }
 
 /// Build the Python cipher snippet embedded in the agent when a key is set.
+/// `salt_literal` / `pass_literal` are Python bytes literals (e.g. `b'..'`)
+/// emitted by the host; they are defined FIRST so the PBKDF2 derivation works
+/// and the keys match the host `KeySet` exactly.
 /// The agent prefers a real AEAD library (cryptography / pycryptodome) and
 /// falls back to the stdlib-only cipher; the host auto-detects the mode.
-pub fn python_cipher_src() -> &'static str {
-    r#"
+pub fn python_cipher_src(salt_literal: &str, pass_literal: &str) -> String {
+    format!(
+        r#"
 import hmac
 
 def _sha(data):
     return hashlib.sha256(data).digest()
 
 # PBKDF2-HMAC-SHA256, 64 output bytes: ENC_KEY || MAC_KEY (must match host).
-_derived = hashlib.pbkdf2_hmac('sha256', PASS.encode(), SALT, 100000, 64)
+# PASS and SALT are bytes already (no .encode()).
+SALT = {salt_literal}
+PASS = {pass_literal}
+_derived = hashlib.pbkdf2_hmac('sha256', PASS, SALT, 100000, 64)
 ENC_KEY = _derived[:32]
 MAC_KEY = _derived[32:]
-
+"#
+    ) + r#"
 def _prf(enc_key, nonce, counter):
     return bytearray(_sha(enc_key + nonce + struct.pack('!Q', counter)))
 
@@ -325,19 +341,19 @@ try:
             return None
 except Exception:
     try:
-        from Crypto.Cipher.ChaCha20_Poly1305 import ChaCha20_Poly1305 as _CC
+        from Crypto.Cipher import ChaCha20_Poly1305 as _CC
         def enc_frame(frame):
             nonce = os.urandom(12)
             c = _CC.new(key=ENC_KEY, nonce=nonce)
-            ct = c.encrypt(frame)
-            total = len(nonce) + len(ct)
-            return struct.pack('!I', total) + nonce + ct
+            ct, _tag = c.encrypt_and_digest(frame)
+            total = len(nonce) + len(ct) + len(_tag)
+            return struct.pack('!I', total) + nonce + ct + _tag
         def dec_frame(record):
             if len(record) < 12 + 16:
                 return None
             try:
                 c = _CC.new(key=ENC_KEY, nonce=record[:12])
-                return c.decrypt(record[12:])
+                return c.decrypt_and_verify(record[12:-16], record[-16:])
             except Exception:
                 return None
     except Exception:
@@ -365,7 +381,6 @@ class _EncReader:
         return dec_frame(record)
 "#
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,11 +476,59 @@ mod tests {
     }
 
     #[test]
+    fn python_kdf_matches_host_keyset() {
+        // The real parity guard: python's pbkdf2_hmac output must equal the
+        // host KeySet keys, and the emitted header must exec cleanly.
+        let Ok(output) = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import hashlib;\
+print(hashlib.pbkdf2_hmac('sha256', b'pw', b'salt-salt-16b!!', 100000, 64).hex())",
+            )
+            .output()
+        else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let hex = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let keys = KeySet::new("pw", b"salt-salt-16b!!");
+        assert_eq!(keys.aead_hex(), hex, "host KeySet must equal python KDF");
+        // The cipher header must exec without NameError/AttributeError.
+        let header = python_cipher_src("b'salt-salt-16b!!'", "b'pw'");
+        let script = format!(
+            "import hashlib, hmac, os, struct\n{header}\nprint('OK' if len(ENC_KEY) == 32 and len(MAC_KEY) == 32 else 'BAD')"
+        );
+        let exec = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("spawn python");
+        assert!(
+            exec.status.success() && String::from_utf8_lossy(&exec.stdout).trim() == "OK",
+            "cipher header exec failed: {} {}",
+            String::from_utf8_lossy(&exec.stdout),
+            String::from_utf8_lossy(&exec.stderr)
+        );
+    }
+
+    #[test]
     fn python_snippet_has_aead_and_fallback() {
-        let src = python_cipher_src();
+        let src = python_cipher_src("b'salt'", "b'pass'");
         assert!(src.contains("ChaCha20Poly1305"));
         assert!(src.contains("pbkdf2_hmac"));
         assert!(src.contains("def enc_frame"));
         assert!(src.contains("def dec_frame"));
+        // SALT/PASS are defined BEFORE the derivation that uses them.
+        let salt_pos = src.find("SALT = b'salt'").expect("salt def");
+        let pass_pos = src.find("PASS = b'pass'").expect("pass def");
+        let kdf_pos = src.find("pbkdf2_hmac").expect("kdf");
+        assert!(
+            salt_pos < kdf_pos && pass_pos < kdf_pos,
+            "SALT/PASS must precede the KDF"
+        );
+        // PASS is used as raw bytes (no .encode()).
+        assert!(!src.contains("PASS.encode()"));
     }
 }

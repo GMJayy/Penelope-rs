@@ -459,8 +459,10 @@ fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Resu
 
     // PTY master + child shell.
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let mut shell_c = shell.into_bytes();
-    shell_c.push(0);
+    // Build the CString BEFORE fork(); appending a NUL then calling
+    // CString::new would panic in the child on every execution.
+    let shell_cstr =
+        std::ffi::CString::new(shell.into_bytes()).map_err(|_| "invalid shell path".to_string())?;
     let mut sh_arg = b"-i\0".to_vec();
     let _ = &mut sh_arg;
     let master: RawFd;
@@ -490,8 +492,6 @@ fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Resu
                 if s > 2 {
                     libc::close(s);
                 }
-                let shell_cstr =
-                    std::ffi::CString::new(shell_c.clone()).expect("shell path with nul");
                 let shell_ptr = shell_cstr.as_ptr();
                 let dash_i = std::ffi::CString::new("-i").expect("nul");
                 libc::execl(
@@ -665,10 +665,8 @@ fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Resu
                     if frame.data.is_empty() {
                         return Err("remote close".to_string());
                     }
-                    out.extend_from_slice(&wire(
-                        &cipher,
-                        Messenger::encode(TYPE_SHELL, &frame.data),
-                    ));
+                    // Do NOT echo back: the PTY echoes locally (and must not
+                    // reflect passwords when ECHO is off).
                     unsafe {
                         libc::write(
                             master,

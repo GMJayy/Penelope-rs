@@ -626,11 +626,18 @@ fn parse_mcp_request(inbuf: &mut Vec<u8>) -> Option<McpRequest> {
         .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
         .and_then(|(_, v)| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let body_start = header_end + 4;
-    if inbuf.len() < body_start + content_length {
+    // Unauthenticated DoS guard: reject absurd lengths before any arithmetic
+    // (usize::MAX used to overflow into an out-of-bounds slice panic).
+    if content_length > MAX_OUTPUT {
+        inbuf.clear();
         return None;
     }
-    let body = inbuf[body_start..body_start + content_length].to_vec();
+    let body_start = header_end.checked_add(4)?;
+    let body_end = body_start.checked_add(content_length)?;
+    if inbuf.len() < body_end {
+        return None;
+    }
+    let body = inbuf[body_start..body_end].to_vec();
     *inbuf = Vec::new();
     Some(McpRequest {
         method,

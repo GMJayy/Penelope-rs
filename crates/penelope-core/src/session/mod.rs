@@ -389,7 +389,7 @@ pub struct Session {
     /// True once the Python agent is deployed.
     pub agent: bool,
     /// Port forwarding tunnels: agent stdin stream id -> local conn id.
-    pub portfwd_streams: HashMap<u16, u64>,
+    pub portfwd_streams: HashMap<u16, (u64, bool)>,
     /// Cipher for encrypted agent frames (set when deployed with -K).
     pub cipher: Option<crate::crypto::KeySet>,
     /// Streaming decoder for encrypted frames from the wire.
@@ -879,13 +879,24 @@ impl Session {
                 let mut id = [0u8; 2];
                 id.copy_from_slice(&frame.data[..2]);
                 let payload = &frame.data[2..];
-                // Port forwarding tunnels are routed by stream id.
+                // Port forwarding tunnels are routed by stream id. EOF on
+                // stdout closes the local client; EOF on stderr only drops
+                // the error side.
                 let stream_num = u16::from_be_bytes(id);
-                if self.portfwd_streams.contains_key(&stream_num) {
-                    let conn_id = self.portfwd_streams[&stream_num];
+                if let Some((conn_id, is_err)) = self.portfwd_streams.get(&stream_num).copied() {
                     if payload.is_empty() {
                         self.portfwd_streams.remove(&stream_num);
-                        app.close_portfwd_conn(conn_id);
+                        if !is_err {
+                            app.close_portfwd_conn(conn_id);
+                        }
+                    } else if is_err {
+                        // Relay errors go to the operator log, not the tunnel.
+                        let text = String::from_utf8_lossy(payload);
+                        for line in text.lines().take(4) {
+                            if !line.trim().is_empty() {
+                                app.logger.warn(&format!("<REMOTE> portfwd: {line}"));
+                            }
+                        }
                     } else {
                         app.portfwd_conn_data(conn_id, payload);
                     }
@@ -923,8 +934,14 @@ impl Session {
                                     } else {
                                         if job.err.len() + payload.len() > job.max_capture {
                                             job.truncated = true;
+                                            let take = job.max_capture
+                                                - job.err.len().min(job.max_capture);
+                                            job.err.extend_from_slice(
+                                                &payload[..take.min(payload.len())],
+                                            );
+                                        } else {
+                                            job.err.extend_from_slice(payload);
                                         }
-                                        job.err.extend_from_slice(payload);
                                     }
                                 }
                                 _ => {
@@ -3146,7 +3163,17 @@ impl Session {
                 return false;
             }
         };
-        let bat_content = crate::transfer::windows::upload_bat("", "%TEMP%", &destination);
+        let bat_content = crate::transfer::windows::upload_bat(
+            "",
+            &format!(
+                "%TEMP%\\{}.zip",
+                zip_path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "upload".to_string())
+            ),
+            &destination,
+        );
         // The zip URL is only known once the server runs; pass a placeholder
         // and rewrite it below.
         let bat_path = match crate::transfer::windows::write_temp_file("bat", &bat_content) {
@@ -3165,7 +3192,16 @@ impl Session {
             return false;
         };
         // Rewrite the batch with the real zip URL.
-        let bat_content = crate::transfer::windows::upload_bat(&zip_url, "%TEMP%", &destination);
+        // zip_dest must be a FILE, never the %TEMP% directory itself
+        // (the batch script runs `del /q` on it).
+        let zip_dest = format!(
+            "%TEMP%\\{}.zip",
+            zip_path
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "upload".to_string())
+        );
+        let bat_content = crate::transfer::windows::upload_bat(&zip_url, &zip_dest, &destination);
         if std::fs::write(&bat_path, bat_content).is_err() {
             app.logger.error("upload preparation failed");
             app.stop_file_server(server_id);
@@ -3240,8 +3276,12 @@ impl Session {
         let frame = messenger::exec_frame(b'P', stdin_id, stdout_id, stderr_id, code.as_bytes())
             .map_err(|e| format!("exec frame failed: {e}"))?;
         self.send_tlv_frame(&frame);
+        // The relay writes responses to stdout_stream and errors to
+        // stderr_stream; register BOTH or the tunnel is one-way.
         self.portfwd_streams
-            .insert(u16::from_be_bytes(stdin_id), conn_id);
+            .insert(u16::from_be_bytes(stdout_id), (conn_id, false));
+        self.portfwd_streams
+            .insert(u16::from_be_bytes(stderr_id), (conn_id, true));
         let _ = app;
         Ok(stdin_id)
     }

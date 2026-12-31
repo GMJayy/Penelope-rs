@@ -1,6 +1,11 @@
 //! TLS transport support (R3): a self-signed server config for TLS listeners
 //! and a `Transport` wrapper that drives rustls by hand so mio readiness on
 //! the underlying TCP socket keeps working.
+//!
+//! The wrapper holds the mio stream directly (cross-platform, no fd
+//! duplication) and never loses plaintext: `write` buffers into rustls and
+//! returns `Ok(n)` even when flushing records hits `WouldBlock`, with
+//! `wants_write()` keeping `Interest::WRITABLE` alive.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -26,64 +31,51 @@ pub fn server_config() -> Result<Arc<ServerConfig>, String> {
     Ok(Arc::new(config))
 }
 
-/// Convert a mio stream to its std form by duplicating the fd (the mio
-/// handle is dropped by the caller).
-pub fn to_std_stream(stream: mio::net::TcpStream) -> std::io::Result<std::net::TcpStream> {
-    use std::os::fd::{FromRawFd, IntoRawFd};
-    let raw = stream.into_raw_fd();
-    let fd = nix::unistd::dup(unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) })
-        .map_err(|e| std::io::Error::other(e.to_string()))?
-        .into_raw_fd();
-    // Close the original handle we took ownership of.
-    drop(unsafe { std::net::TcpStream::from_raw_fd(raw) });
-    Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
-}
-
 /// Session transport: plain mio stream or rustls-driven TLS over one.
 ///
 /// TLS is driven manually (`read_tls` / `process_new_packets` /
 /// `write_tls`) so the underlying socket keeps its mio registration and the
 /// handshake interleaves with normal read/write readiness.
 pub struct Transport {
-    sock: std::net::TcpStream,
+    sock: mio::net::TcpStream,
     tls: Option<ServerConnection>,
 }
 
 impl Transport {
     /// Plain transport.
-    pub fn plain(sock: std::net::TcpStream) -> Self {
+    pub fn plain(sock: mio::net::TcpStream) -> Self {
         Transport { sock, tls: None }
     }
 
     /// TLS transport with an in-progress server handshake.
-    pub fn tls(sock: std::net::TcpStream, conn: ServerConnection) -> Self {
+    pub fn tls(sock: mio::net::TcpStream, conn: ServerConnection) -> Self {
         Transport {
             sock,
             tls: Some(conn),
         }
     }
 
-    /// The underlying socket for mio registration.
-    pub fn socket(&mut self) -> &mut std::net::TcpStream {
+    /// The underlying socket for direct mio handling (prefer the
+    /// register/reregister/deregister helpers).
+    pub fn socket(&mut self) -> &mut mio::net::TcpStream {
         &mut self.sock
     }
 
-    /// Underlying fd (for TCP_INFO sampling).
+    /// Underlying fd (for TCP_INFO sampling). Unix only.
+    #[cfg(unix)]
     pub fn as_raw_fd(&self) -> i32 {
         use std::os::fd::AsRawFd;
         self.sock.as_raw_fd()
     }
 
-    /// Register with a mio poll registry (delegates to the TCP socket).
+    /// Register with a mio poll registry.
     pub fn register(
         &mut self,
         registry: &mio::Registry,
         token: mio::Token,
         interest: mio::Interest,
     ) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let mut source = mio::unix::SourceFd(&self.sock.as_raw_fd());
-        registry.register(&mut source, token, interest)
+        registry.register(&mut self.sock, token, interest)
     }
 
     /// Reregister with a mio poll registry.
@@ -93,23 +85,28 @@ impl Transport {
         token: mio::Token,
         interest: mio::Interest,
     ) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let mut source = mio::unix::SourceFd(&self.sock.as_raw_fd());
-        registry.reregister(&mut source, token, interest)
+        registry.reregister(&mut self.sock, token, interest)
     }
 
     /// Deregister from a mio poll registry.
     pub fn deregister(&mut self, registry: &mio::Registry) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let mut source = mio::unix::SourceFd(&self.sock.as_raw_fd());
-        registry.deregister(&mut source)
+        registry.deregister(&mut self.sock)
     }
 
-    /// Whether the TLS handshake has completed.
+    /// Whether the TLS handshake is still in progress.
     pub fn handshaking(&self) -> bool {
         self.tls
             .as_ref()
             .map(|c| c.is_handshaking())
+            .unwrap_or(false)
+    }
+
+    /// Whether rustls still wants to write (handshake in progress or pending
+    /// records) — callers must keep `Interest::WRITABLE` alive for it.
+    pub fn wants_write(&self) -> bool {
+        self.tls
+            .as_ref()
+            .map(|c| c.is_handshaking() || c.wants_write())
             .unwrap_or(false)
     }
 
@@ -169,13 +166,24 @@ impl Transport {
                 Ok(0) => {
                     // Need more TLS records from the wire.
                     if conn.wants_write() {
-                        let _ = conn.write_tls(&mut self.sock);
+                        match conn.write_tls(&mut self.sock) {
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                return Err(e);
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     match conn.read_tls(&mut self.sock) {
                         Ok(0) => {
-                            // EOF on the wire; surface a clean EOF when no
-                            // plaintext remains.
-                            let _ = conn.process_new_packets();
+                            // EOF on the wire: drain any remaining plaintext
+                            // before surfacing EOF.
+                            let state = conn
+                                .process_new_packets()
+                                .map_err(|e| std::io::Error::other(format!("tls: {e}")))?;
+                            if state.plaintext_bytes_to_read() > 0 {
+                                continue;
+                            }
                             return Ok(0);
                         }
                         Ok(_) => {
@@ -194,7 +202,10 @@ impl Transport {
         }
     }
 
-    /// Write application bytes; TLS records are flushed to the wire.
+    /// Write application bytes; TLS records are flushed to the wire. Returns
+    /// `Ok(n)` once rustls accepted the plaintext even if flushing records
+    /// hit `WouldBlock` — `wants_write()` keeps `Interest::WRITABLE` alive
+    /// so the records drain later. Never lose or duplicate plaintext.
     pub fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.handshaking() {
             self.drive_handshake()?;
@@ -203,7 +214,16 @@ impl Transport {
             return self.sock.write(buf);
         };
         let n = conn.writer().write(buf).unwrap_or(0);
-        self.flush_tls()?;
+        // Flush as much as possible; WouldBlock leaves records buffered in
+        // rustls (wants_write stays true).
+        while conn.wants_write() {
+            match conn.write_tls(&mut self.sock) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
         Ok(n)
     }
 
@@ -218,7 +238,7 @@ impl Transport {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     // Leftover records stay buffered in the connection; the
-                    // next WRITABLE event retries via session.flush_outbuf.
+                    // next WRITABLE event retries via wants_write().
                     return Err(e);
                 }
                 Err(e) => return Err(e),

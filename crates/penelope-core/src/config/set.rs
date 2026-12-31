@@ -646,7 +646,13 @@ pub fn set_option(options: &mut Options, name: &str, value: &Value) -> Result<Ve
         "no_disk" => options.no_disk = expect_bool(name, value)?,
         "no_timestamps" => options.no_timestamps = expect_bool(name, value)?,
         "no_colored_timestamps" => options.no_colored_timestamps = expect_bool(name, value)?,
-        "max_maintain" => options.max_maintain = expect_int(name, value)?,
+        "max_maintain" => {
+            let v = expect_int(name, value)?;
+            if v <= 0 {
+                return Err(Error::Args(format!("{} must be >= 1", name)));
+            }
+            options.max_maintain = v;
+        }
         "maintain" => {
             let v = expect_int(name, value)?;
             messages.extend(options.set_maintain(v));
@@ -667,8 +673,18 @@ pub fn set_option(options: &mut Options, name: &str, value: &Value) -> Result<Ve
         "dev_mode" => options.dev_mode = expect_bool(name, value)?,
         "silent" => options.silent = expect_bool(name, value)?,
         "latency" => match value {
-            Value::Float(f) => options.latency = *f,
-            Value::Int(i) => options.latency = *i as f64,
+            Value::Float(f) => {
+                if !f.is_finite() || *f < 0.0 {
+                    return Err(Error::Args(format!("{} must be a finite value >= 0", name)));
+                }
+                options.latency = *f;
+            }
+            Value::Int(i) => {
+                if *i < 0 {
+                    return Err(Error::Args(format!("{} must be a finite value >= 0", name)));
+                }
+                options.latency = *i as f64;
+            }
             other => return Err(type_error(name, "float", other)),
         },
         "histlength" => {

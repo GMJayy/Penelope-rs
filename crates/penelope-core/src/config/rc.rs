@@ -101,7 +101,9 @@ pub fn apply_rc_content(options: &mut Options, content: &str) -> Result<Vec<Stri
         }
         if let Some((target, value_text)) = line.split_once('=') {
             let target = target.trim();
-            let value_text = value_text.trim();
+            // Inline comments after the value are stripped (values may be
+            // quoted; only an unquoted # starts a comment).
+            let value_text = strip_inline_comment(value_text.trim());
             if let Some(name) = target.strip_prefix("options.") {
                 let value = parse_literal(value_text)
                     .map_err(|e| Error::Config(format!("peneloperc line {}: {}", line_no, e)))?;
@@ -137,8 +139,29 @@ pub fn load_rc(options: &mut Options) -> Result<Vec<String>> {
     apply_rc_content(options, &content)
 }
 
-#[cfg(test)]
+/// Strip an inline `#` comment that is not inside a quoted string.
+fn strip_inline_comment(value: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return value[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    value
+}
+
 mod tests {
+    #[allow(unused_imports)]
     use super::*;
 
     #[test]

@@ -466,6 +466,8 @@ impl App {
     /// Stop (remove) a listener by id.
     pub fn stop_listener(&mut self, id: u32) {
         if let Some(listener) = self.listeners.remove(&id) {
+            self.tokens
+                .retain(|_, k| !matches!(k, TokenKind::Listener(lid) if *lid == id));
             self.logger.warn(&format!(
                 "Stopping TCPListener({}:{})",
                 listener.host, listener.port
@@ -555,7 +557,10 @@ impl App {
         let token = self.alloc_token(TokenKind::Session(id));
         transport
             .register(self.poll.registry(), token, Interest::READABLE)
-            .map_err(|e| Error::Net(format!("session register failed: {e}")))?;
+            .map_err(|e| {
+                self.tokens.remove(&token.0);
+                Error::Net(format!("session register failed: {e}"))
+            })?;
         let local_host = local
             .map(|a| a.ip().to_string())
             .unwrap_or_else(|| "127.0.0.1".to_string());
@@ -911,6 +916,8 @@ impl App {
         if session.closed {
             session.shutdown();
             let _ = session.socket.deregister(self.poll.registry());
+            self.tokens
+                .retain(|_, k| !matches!(k, TokenKind::Session(sid) if *sid == id));
             self.on_session_closed(id, session);
         } else {
             let _ = self.tokens.get(&session.token.0).cloned();
@@ -1502,7 +1509,9 @@ impl App {
                 let _ = session.socket.flush_tls();
                 session.flush_outbuf();
             }
-            session.pump_upload_stream();
+            if !session.closed {
+                session.pump_upload_stream();
+            }
             self.put_session(id, session);
         }
     }

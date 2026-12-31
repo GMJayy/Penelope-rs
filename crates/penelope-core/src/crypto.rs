@@ -258,7 +258,10 @@ impl FrameDecoder {
             if let Some(frame) = frame {
                 frames.push(frame);
             } else if self.mode.is_some() {
-                // MAC failure on an established mode: desync, stop.
+                // MAC failure on an established mode: desync. Dropping the
+                // buffer cannot un-corrupt the stream, but it prevents the
+                // session from wedging until timeout (and writing .noagent).
+                self.buf.clear();
                 break;
             } else {
                 // Neither mode authenticated; drop and continue scanning.

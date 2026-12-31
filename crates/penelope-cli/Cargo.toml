@@ -18,5 +18,3 @@ nix = { version = "0.32", default-features = false, features = ["fs"] }
 [dependencies]
 penelope-core = { path = "../penelope-core" }
 
-[dev-dependencies]
-tempfile = "3"

@@ -27,6 +27,7 @@ use crate::util::{color, paint};
 use crate::worker::{LoopCallback, WorkerPool};
 
 /// Maximum number of input bytes processed per event-loop turn on Windows.
+#[cfg(windows)]
 const WIN_INPUT_QUEUE: usize = 256;
 
 /// What a poll token refers to.

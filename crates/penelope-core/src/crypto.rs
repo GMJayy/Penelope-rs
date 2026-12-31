@@ -14,6 +14,7 @@
 //! material in band.
 
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 /// Nonce size per frame.
 pub const NONCE_SIZE: usize = 16;
@@ -94,7 +95,7 @@ impl Cipher {
         h.update(nonce);
         h.update(ct);
         let expect = h.finalize();
-        if expect[..TAG_SIZE] != *tag {
+        if !bool::from(expect[..TAG_SIZE].ct_eq(tag)) {
             return None;
         }
         let mut plain = ct.to_vec();
@@ -146,16 +147,18 @@ impl FrameDecoder {
 /// Build the Python cipher snippet embedded in the agent when a key is set.
 pub fn python_cipher_src() -> &'static str {
     r#"
+import hmac
+
 def _sha(data):
     return hashlib.sha256(data).digest()
 
 def _prf(enc_key, nonce, counter):
-    return _sha(enc_key + nonce + counter.to_bytes(8, 'big'))
+    return bytearray(_sha(enc_key + nonce + struct.pack('!Q', counter)))
 
 def _crypt(enc_key, nonce, data):
     out = bytearray(data)
     counter = 0
-    block = b''
+    block = bytearray()
     for i in range(len(out)):
         off = i % 32
         if off == 0:
@@ -172,12 +175,12 @@ def enc_frame(frame):
     return struct.pack('!I', total) + nonce + ct + tag
 
 def dec_frame(record):
-    if len(record) < 36:
+    if len(record) < 32:
         return None
-    nonce = record[4:20]
-    ct = record[20:-16]
+    nonce = record[:16]
+    ct = record[16:-16]
     tag = record[-16:]
-    if _sha(MAC_KEY + nonce + ct)[:16] != tag:
+    if not hmac.compare_digest(_sha(MAC_KEY + nonce + ct)[:16], tag):
         return None
     return _crypt(ENC_KEY, nonce, ct)
 
@@ -246,5 +249,52 @@ mod tests {
         let src = python_cipher_src();
         assert!(src.contains("def enc_frame"));
         assert!(src.contains("def dec_frame"));
+    }
+
+    #[test]
+    fn rust_python_cipher_roundtrip() {
+        use std::process::Command;
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let pass = "p@ss'phrase\"\\123";
+        let salt = [
+            0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0, 1, 2, 3, 4, 5, 6, 7,
+        ];
+        let cipher = Cipher::new(pass, &salt);
+        let msg = b"\x01\x00\x05hello";
+        let wire = cipher.encrypt_frame(msg, &[9u8; NONCE_SIZE]);
+        let wire_hex: String = wire.iter().map(|b| format!("{:02x}", b)).collect();
+        let salt_hex: String = salt.iter().map(|b| format!("{:02x}", b)).collect();
+        let pass_hex: String = pass
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        let script = format!(
+            "import hashlib, os, struct\n{}\nSALT = bytes.fromhex('{}')\nPASS = bytes.fromhex('{}')\nENC_KEY = _sha(b'penelope-enc-v1' + SALT + PASS)\nMAC_KEY = _sha(b'penelope-mac-v1' + SALT + PASS)\nwire = bytes.fromhex('{}')\ntotal = struct.unpack('!I', wire[:4])[0]\nplain = dec_frame(wire[4:4 + total])\nassert plain == b'\\x01\\x00\\x05hello', repr(plain)\nprint(enc_frame(plain).hex())\n",
+            python_cipher_src(),
+            salt_hex,
+            pass_hex,
+            wire_hex,
+        );
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("python3");
+        assert!(
+            out.status.success(),
+            "python3 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let py_hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let py_wire: Vec<u8> = (0..py_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&py_hex[i..i + 2], 16).expect("hex"))
+            .collect();
+        let mut decoder = FrameDecoder::default();
+        let decoded = decoder.feed(&cipher, &py_wire);
+        assert_eq!(decoded, vec![msg.to_vec()]);
     }
 }

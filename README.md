@@ -33,7 +33,6 @@ before. Note the deployment command itself travels through the victim's shell,
 so the key material is in band at deploy time — inherent to any in-band agent.
 
 ## Contents
-## Contents
 
 - [Implementation status](#implementation-status) — what is done vs original Python 0.21.13
 - [Why a Rust port](#why-a-rust-port)
@@ -71,8 +70,10 @@ Python 0.21.13:
 | RTT/jitter signal sampling | implemented | implemented | Linux TCP_INFO sampling, Signal column in `sessions` |
 | Custom Python `Module` in `peneloperc` | implemented | not feasible | needs embedded Python interpreter; Rust `Module` registry is extension path |
 
-**Same as upstream (unimplemented in both)**: encryption, remote port
-forwarding, SOCKS/HTTP proxy, team server, HTTPS/DNS agents.
+**Same as upstream (unimplemented in both)**: remote port
+forwarding, SOCKS/HTTP proxy, team server, HTTPS/DNS agents (in-band agent
+channel encryption is available via `-K/--key`; pre-deploy shell traffic
+remains plaintext).
 
 **Deferred verification** (requires a Unix host): PTY upgrade,
 live resize, and terminal restore on Linux/macOS targets; Python baseline
@@ -96,13 +97,8 @@ Rust port targets the same operator experience on every supported host:
 The Rust port is not a drop-in replacement for every Python convenience.
 Notable limitations:
 
-- Standalone Python fallback download/extract for targets without Python is
-  not implemented.
-- `portfwd` local port forwarding is not implemented.
-- Windows target upload/folder transfer is not implemented.
 - Python class-based custom modules in `peneloperc` cannot run.
 - The menu uses a non-blocking in-process line editor, not GNU readline.
-- RTT/jitter signal sampling is not implemented.
 
 See [PARITY.md](PARITY.md) for the full itemized checklist.
 
@@ -235,8 +231,7 @@ Commands: `run`, `upload`, `download`, `open`, `maintain`, `spawn`, `upgrade`,
 `listeners` (view/add/stop), `payloads`, `connect`, `Interfaces`, `help`,
 `modules`, `history`, `cd`, `lcd`, `reset`, `reload`, `SET`, `DEBUG`, `exit`.
 
-Use `help <command>` for argument syntax. `portfwd` local forwarding is
-parsed but reported unavailable in this build (see `PARITY.md`).
+Use `help <command>` for argument syntax.
 
 ### Modules
 
@@ -376,20 +371,9 @@ step at a time (`App::step`).
 
 ## What is not yet ported or differs
 
-See `PARITY.md` for the complete, itemized checklist. Main gaps in this build:
+See `PARITY.md` for the complete, itemized checklist. Main differences in this
+build:
 
-- Standalone Python fallback download/extract for targets without Python is not
-  implemented; if remote Python is unavailable the session falls back to
-  Readline mode.
-- `portfwd` local port forwarding is not implemented (the command parses and
-  reports that forwarding is unavailable).
-- Windows target upload/folder transfer is not implemented; Windows downloads
-  support a single file through PowerShell.
-- `options.upload_random_suffix` is parsed but not applied to uploaded names.
-- Auto-maintain respawns on session death is not fully wired (it runs on boot
-  and via the `maintain` command).
-- Module `on_session_end` hook dispatch is not wired (no built-in module uses
-  it). `on_session_start` and `on_first_attach` are dispatched.
 - The Python class-based custom modules in `peneloperc` cannot run; Rust
   modules are registered at compile time.
 - `DEBUG` opens a fixed state-inspection console instead of a full Python
@@ -400,16 +384,13 @@ See `PARITY.md` for the complete, itemized checklist. Main gaps in this build:
   the built-in palette is kept.
 - The menu uses a non-blocking in-process line editor rather than GNU readline;
   history and TAB completion are supported, remote path completion is minimal.
-- RTT/jitter signal sampling is not implemented (the `sessions` table omits the
-  signal column).
 - The target-side agent remains Python (embedded, compressed and deployed in
   band) so that no Rust runtime is required on targets.
 - Python `--no-disk` behavior on macOS/Windows is approximated with a temp dir
   (not true RAM), with the same warning.
 
 Not implemented future work (extension points documented in `AGENTS.md`):
-encryption, remote port forwarding, socks/http proxy, team server, HTTPS/DNS
-agents.
+remote port forwarding, socks/http proxy, team server, HTTPS/DNS agents.
 
 ## Security considerations
 

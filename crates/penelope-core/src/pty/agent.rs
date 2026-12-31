@@ -46,33 +46,25 @@ pub fn agent_source(
         .replace("__MESSENGER__", MESSENGER_SRC)
         .replace("__STREAM__", STREAM_SRC)
         .replace("__EXEC__", exec_body);
-    let head = match crypto {
+    match crypto {
         Some((pass, salt)) => {
+            let cipher = format!(
+                "{}\nSALT = {}\nPASS = {}\nENC_KEY = _sha(b'penelope-enc-v1' + SALT + PASS)\nMAC_KEY = _sha(b'penelope-mac-v1' + SALT + PASS)\n",
+                crate::crypto::python_cipher_src(),
+                py_bytes_literal(salt),
+                py_bytes_literal(pass.as_bytes()),
+            );
             body = body
                 .replace("__ENCRYPTED__", "True")
-                .replace("__KEY_PASS__", &py_string_literal(pass))
-                .replace("__KEY_SALT__", &py_bytes_literal(salt))
-                .replace("__CIPHER__", crate::crypto::python_cipher_src());
-            format!(
-                "import hashlib\nSALT = {}\nPASS = {}\nENC_KEY = _sha(b'penelope-enc-v1' + SALT + PASS)\nMAC_KEY = _sha(b'penelope-mac-v1' + SALT + PASS)\n",
-                py_string_literal(&hex_encode(salt)),
-                py_string_literal(pass)
-            )
+                .replace("__CIPHER__", &cipher);
         }
         None => {
             body = body
                 .replace("__ENCRYPTED__", "False")
-                .replace("__KEY_PASS__", "''")
-                .replace("__KEY_SALT__", "b''")
                 .replace("__CIPHER__", "");
-            String::new()
         }
-    };
-    format!("{}\n\n{}\n\n{}{}", MESSENGER_SRC, STREAM_SRC, head, body)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+    body
 }
 
 fn py_bytes_literal(bytes: &[u8]) -> String {
@@ -170,6 +162,8 @@ mod tests {
         assert!(source.contains("ENCRYPTED = True"));
         assert!(source.contains("def enc_frame"));
         assert!(source.contains("ENC_KEY"));
+        assert_eq!(source.matches("class Messenger:").count(), 1);
+        assert!(source.find("def _sha(") < source.find("ENC_KEY = _sha("));
         let plain = agent_source("/bin/bash", "/bin/sh", 32768, true, None);
         assert!(plain.contains("ENCRYPTED = False"));
         assert!(!plain.contains("def enc_frame"));

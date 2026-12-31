@@ -112,6 +112,39 @@ for staged agents). Next, in the agreed order:
   inside the embedded agent; the native agent treats 'P' as a shell command —
   keep that fallback).
 
+
+## Second audit round (Jan 2026) - status
+
+An external audit found 48 runtime bugs at commit 6335c19. Fixed and pushed:
+
+- ALL 11 criticals (d052ade): the -K python agent chain (SALT/PASS ordering,
+  PASS bytes, PBKDF2 override - now guarded by python-oracle parity tests),
+  agent CString fork panic, agent --tls deadlock, TYPE_SHELL echo-back,
+  portfwd one-way registration (stdout/stderr both routed), Transport write
+  duplication on WouldBlock, TLS WRITABLE interest, Windows compile,
+  Windows zip_dest=directory, DownloadStream stderr OOM, MCP Content-Length
+  overflow panic (unauthenticated DoS).
+- High: 2.1 2.2 2.3 2.4 2.5 2.7 2.8 2.9 2.10 2.12 2.13 2.16 (0c3f038,
+  8b7a7ff). Note 2.7: the agent TLV scanner WAITS on valid-but-incomplete
+  headers (split-frame correctness beats resync; the agent only receives
+  host data which is always valid).
+- Medium/low: 3.1 3.3(utf8) 3.4 3.5 3.7 3.10 3.11 3.12 3.14 4.1 4.2 4.5
+  (d5192cb, 7cc4a73).
+
+STILL OPEN (verify against the audit list before working on them):
+2.6 (HTTP server: header cap enforcement, streaming uploads, timeouts),
+2.11 residue (pre-negotiation noise resync in FrameDecoder),
+2.14 (upload amplification copies, spool loaded to RAM in
+finish_download_stream, WinFetch cleanup on failure), 2.15 (FTP client),
+2.17 residue (remove the no-op apply_proxy call sites entirely), 3.2
+(App::ask blocking, HTTP disk I/O on the loop), 3.6 (agent SIG_IGN
+inheritance, POLLHUP busy-spin, short writes), 3.8 (log/MCP/local security
+details), 3.9 (misc functional bugs listed there), 3.13 (peneloperc
+TOCTOU), 4.3 4.4 4.5-residue, and the perf items in section 5 of the audit
+(regex LazyLock, O(n^2) marker scan, scratch buffers, stdin thread+waker).
+The WorkerPool Drop must NOT join worker threads (hang reproduced);
+catch_unwind must stay on the job call.
+
 ## Testing rules
 
 - Integration tests live in `crates/penelope-core/tests/integration.rs` and

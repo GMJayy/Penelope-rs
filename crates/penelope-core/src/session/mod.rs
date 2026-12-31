@@ -150,6 +150,8 @@ pub enum AgentPurpose {
     Collect,
     /// Stream upload data to stdin.
     Upload,
+    /// Stream a binary download into a spool file (no capture limit).
+    DownloadStream,
 }
 
 /// An in-flight agent stream job.
@@ -164,6 +166,8 @@ pub struct AgentJob {
     deadline: Option<Instant>,
     max_capture: usize,
     truncated: bool,
+    /// Download spool (path, file, bytes written).
+    spool: Option<(PathBuf, std::fs::File, u64)>,
 }
 
 /// One prepared upload item.
@@ -230,6 +234,15 @@ enum UploadStage {
         dest_path: String,
         is_archive: bool,
         remote_dir: String,
+    },
+    /// Non-agent chunked upload: base64 appended heredoc-style per chunk.
+    Chunks {
+        temp_path: String,
+        dest_path: String,
+        is_archive: bool,
+        remote_dir: String,
+        b64: String,
+        offset: usize,
     },
     /// Windows fetch/unpack via the HTTP file server.
     WinFetch {
@@ -377,11 +390,11 @@ pub struct Session {
     /// Port forwarding tunnels: agent stdin stream id -> local conn id.
     pub portfwd_streams: HashMap<u16, u64>,
     /// Cipher for encrypted agent frames (set when deployed with -K).
-    pub cipher: Option<crate::crypto::Cipher>,
+    pub cipher: Option<crate::crypto::KeySet>,
     /// Streaming decoder for encrypted frames from the wire.
     pub frame_decoder: crate::crypto::FrameDecoder,
     /// Cipher prepared at deploy time; activated on successful deployment.
-    pending_cipher: Option<crate::crypto::Cipher>,
+    pending_cipher: Option<crate::crypto::KeySet>,
     /// Active pending shell op.
     pending: Option<PendingShell>,
     /// Active agent job.
@@ -621,12 +634,9 @@ impl Session {
 
     /// Encrypt one frame when the cipher is active (for batched payloads).
     fn wrap_frame(&self, frame: &[u8]) -> Vec<u8> {
-        if let Some(cipher) = self.cipher.as_ref() {
-            let mut nonce = [0u8; crate::crypto::NONCE_SIZE];
-            if crate::util::fill_random(&mut nonce).is_err() {
-                return frame.to_vec();
-            }
-            cipher.encrypt_frame(frame, &nonce)
+        if let Some(keys) = self.cipher.as_ref() {
+            let mode = self.frame_decoder.mode.unwrap_or(crate::crypto::Mode::Aead);
+            keys.cipher(mode).encrypt_frame(frame)
         } else {
             frame.to_vec()
         }
@@ -634,12 +644,9 @@ impl Session {
 
     /// Send one TLV frame, encrypting when the agent cipher is active.
     pub fn send_tlv_frame(&mut self, frame: &[u8]) {
-        if let Some(cipher) = self.cipher.as_ref() {
-            let mut nonce = [0u8; crate::crypto::NONCE_SIZE];
-            if crate::util::fill_random(&mut nonce).is_err() {
-                return;
-            }
-            self.send_bytes(&cipher.encrypt_frame(frame, &nonce));
+        if let Some(keys) = self.cipher.as_ref() {
+            let mode = self.frame_decoder.mode.unwrap_or(crate::crypto::Mode::Aead);
+            self.send_bytes(&keys.cipher(mode).encrypt_frame(frame));
         } else {
             self.send_bytes(frame);
         }
@@ -729,7 +736,7 @@ impl Session {
         if self.agent {
             // Decrypt framed records first when the cipher is active.
             let data: Vec<u8> = match self.cipher.clone() {
-                Some(cipher) => self.frame_decoder.feed(&cipher, data).concat(),
+                Some(keys) => self.frame_decoder.feed(&keys, data).concat(),
                 None => data.to_vec(),
             };
             match self.messenger.feed(&data) {
@@ -820,6 +827,25 @@ impl Session {
                                     let mut out = std::io::stdout();
                                     let _ = out.write_all(payload);
                                     let _ = out.flush();
+                                }
+                                AgentPurpose::DownloadStream => {
+                                    // Spool to disk; stderr is captured.
+                                    if is_stdout {
+                                        if job.spool.is_none() {
+                                            // Spool file is opened lazily in
+                                            // start_download_stream.
+                                        }
+                                        if let Some((_, file, total)) = job.spool.as_mut() {
+                                            if file.write_all(payload).is_ok() {
+                                                *total += payload.len() as u64;
+                                            }
+                                        }
+                                    } else {
+                                        if job.err.len() + payload.len() > job.max_capture {
+                                            job.truncated = true;
+                                        }
+                                        job.err.extend_from_slice(payload);
+                                    }
                                 }
                                 _ => {
                                     if job.out.len() + job.err.len() + payload.len()
@@ -1459,7 +1485,7 @@ impl Session {
             (pass.clone(), salt)
         });
         if let Some((pass, salt)) = crypto_pair.as_ref() {
-            self.pending_cipher = Some(crate::crypto::Cipher::new(pass, salt));
+            self.pending_cipher = Some(crate::crypto::KeySet::new(pass, salt));
         }
         let crypto_arg = crypto_pair.as_ref().map(|(p, s)| (p.as_str(), s));
         let deploy = match agent::deploy_command(
@@ -1719,6 +1745,7 @@ impl Session {
             deadline,
             max_capture: MAX_CAPTURE,
             truncated: false,
+            spool: None,
         });
     }
 
@@ -2009,7 +2036,7 @@ impl Session {
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                     });
                 let (command, win) = self.build_windows_download(app, &items, &dest);
-                let command = command.unwrap_or_else(|| self.build_download_command(&items));
+                let items_ref = items.clone();
                 self.current_task = Some(TaskRun::Download {
                     items,
                     dest,
@@ -2018,11 +2045,15 @@ impl Session {
                     win,
                 });
                 if self.agent && self.os == Some(Os::Unix) {
-                    self.start_agent_job(app, &command, b'S', AgentPurpose::Collect, None);
-                    if let Some(job) = self.agent_job.as_mut() {
-                        job.max_capture = DOWNLOAD_CAPTURE;
-                    }
+                    // Binary tar streamed over TLV and spooled to disk: no
+                    // capture limit and no base64 overhead.
+                    let quoted = self.build_download_items(&items_ref);
+                    self.start_download_stream(app, &format!("tar czf - -- {quoted}"));
                 } else {
+                    let command = match command {
+                        Some(c) => c,
+                        None => self.build_download_command(&items_ref),
+                    };
                     self.start_marker_exec(
                         app,
                         &command,
@@ -2138,6 +2169,136 @@ impl Session {
             Some(Os::Windows) => ".".to_string(),
             _ => self.cwd_cache.clone().unwrap_or_else(|| ".".to_string()),
         }
+    }
+
+    /// Shell-quoted download items for the streaming tar command.
+    fn build_download_items(&self, items: &[String]) -> String {
+        let mut quoted = Vec::new();
+        for item in items {
+            if item.contains('*') || item.contains('?') || item.contains('[') {
+                quoted.push(item.clone());
+            } else {
+                quoted.push(util::shell_quote(item));
+            }
+        }
+        quoted.join(" ")
+    }
+
+    /// Start a binary tar.gz download streamed over the agent channel and
+    /// spooled to a local file (no capture limit).
+    fn start_download_stream(&mut self, app: &mut App, cmd: &str) {
+        let stdin_id = self.next_stream_id();
+        let stdout_id = self.next_stream_id();
+        let stderr_id = self.next_stream_id();
+        let frame = messenger::exec_frame(b'S', stdin_id, stdout_id, stderr_id, cmd.as_bytes());
+        match frame {
+            Ok(frame) => self.send_tlv_frame(&frame),
+            Err(e) => {
+                app.logger.error(&format!("download exec failed: {e}"));
+                self.current_task = None;
+                self.drive_tasks(app);
+                return;
+            }
+        }
+        if let Ok(close) = messenger::stream_frame(stdin_id, &[]) {
+            self.send_tlv_frame(&close);
+        }
+        // Spool into the session directory; removed after extraction.
+        let spool_name = format!("{}.tgz", crate::util::rand_alpha(10).unwrap_or_default());
+        let path = self.directory.join(&spool_name);
+        let file = match std::fs::File::create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                app.logger.error(&format!("download spool failed: {e}"));
+                self.current_task = None;
+                self.drive_tasks(app);
+                return;
+            }
+        };
+        self.agent_job = Some(AgentJob {
+            purpose: AgentPurpose::DownloadStream,
+            stdout_id,
+            stderr_id,
+            out: Vec::new(),
+            err: Vec::new(),
+            out_closed: false,
+            err_closed: false,
+            deadline: Some(Instant::now() + Duration::from_secs(app.options.timeout_long * 4)),
+            max_capture: 1024 * 1024,
+            truncated: false,
+            spool: Some((path, file, 0)),
+        });
+    }
+
+    /// Extract a spooled download and finish the task.
+    fn finish_download_stream(
+        &mut self,
+        app: &mut App,
+        error: Option<String>,
+        spooled: Option<(PathBuf, std::fs::File, u64)>,
+    ) {
+        let Some(run) = self.current_task.take() else {
+            return;
+        };
+        let TaskRun::Download {
+            dest,
+            open_after,
+            mcp,
+            items,
+            ..
+        } = run
+        else {
+            return;
+        };
+        if let Some(e) = error {
+            app.logger
+                .error(&format!("download stream ended with: {e}"));
+        }
+        let result = match spooled {
+            Some((path, file, total)) => {
+                drop(file);
+                if total == 0 {
+                    Err(crate::error::Error::Transfer(
+                        "target returned no data".to_string(),
+                    ))
+                } else {
+                    let data = std::fs::read(&path).unwrap_or_default();
+                    let _ = std::fs::remove_file(&path);
+                    crate::transfer::download::extract_archive_bytes(&data, &dest)
+                }
+            }
+            None => Err(crate::error::Error::Transfer(
+                "download spool missing".to_string(),
+            )),
+        };
+        match result {
+            Ok(files) => {
+                if let Some(p) = mcp {
+                    let list: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+                    app.mcp_complete_download(&p, Ok(list));
+                } else {
+                    for file in &files {
+                        app.logger.info(&format!("Downloaded: {}", file.display()));
+                    }
+                }
+                if open_after {
+                    for file in files.iter().take(app.options.max_open_files) {
+                        if let Err(e) = crate::transfer::open::open_item(file, false) {
+                            app.logger.error(&format!("open failed: {e}"));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(p) = mcp {
+                    app.mcp_complete_download(&p, Err(e.to_string()));
+                } else {
+                    app.logger.error(&format!("download failed: {e}"));
+                }
+            }
+        }
+        let _ = items;
+        self.drive_tasks(app);
     }
 
     fn build_download_command(&self, items: &[String]) -> String {
@@ -2272,6 +2433,77 @@ impl Session {
                                     follow_up,
                                 );
                             }
+                        }
+                        UploadStage::Chunks {
+                            temp_path,
+                            dest_path,
+                            is_archive,
+                            remote_dir: rdir,
+                            b64,
+                            offset,
+                        } => {
+                            // Append the next chunk, or finalize when done.
+                            let chunk = app.options.upload_chunk_size.max(4096) * 4 / 3 + 16;
+                            if offset >= b64.len() {
+                                let cmd = if is_archive {
+                                    format!(
+                                        "base64 -d < {} | tar xzf - -C {} && rm -f {}",
+                                        util::shell_quote(&temp_path),
+                                        util::shell_quote(&rdir),
+                                        util::shell_quote(&temp_path)
+                                    )
+                                } else {
+                                    format!(
+                                        "base64 -d < {} > {} && rm -f {}",
+                                        util::shell_quote(&temp_path),
+                                        util::shell_quote(&dest_path),
+                                        util::shell_quote(&temp_path)
+                                    )
+                                };
+                                if let Some(TaskRun::Upload { stage, .. }) =
+                                    self.current_task.as_mut()
+                                {
+                                    *stage = UploadStage::Finalize {
+                                        temp_path,
+                                        dest_path,
+                                        is_archive,
+                                        remote_dir: rdir,
+                                    };
+                                }
+                                self.start_marker_exec(
+                                    app,
+                                    &cmd,
+                                    PendingKindTag::Task,
+                                    app.options.timeout_long,
+                                    MAX_CAPTURE,
+                                );
+                                return;
+                            }
+                            let end = (offset + chunk).min(b64.len());
+                            let piece = &b64[offset..end];
+                            let cmd = format!(
+                                "printf '%s\\n' '{}' | base64 -d >> {}",
+                                piece,
+                                util::shell_quote(&temp_path)
+                            );
+                            if let Some(TaskRun::Upload {
+                                stage:
+                                    UploadStage::Chunks {
+                                        offset: off_slot, ..
+                                    },
+                                ..
+                            }) = self.current_task.as_mut()
+                            {
+                                *off_slot = end;
+                            }
+                            self.start_marker_exec(
+                                app,
+                                &cmd,
+                                PendingKindTag::Task,
+                                app.options.timeout_short,
+                                MAX_CAPTURE,
+                            );
+                            return;
                         }
                         UploadStage::Finalize {
                             dest_path,
@@ -2626,6 +2858,7 @@ impl Session {
                 ),
                 max_capture: MAX_CAPTURE,
                 truncated: false,
+                spool: None,
             });
             // Record stage for finalize.
             let rdir = self.current_task_remote_dir();
@@ -2647,34 +2880,39 @@ impl Session {
             app.logger
                 .error("upload failed; falling back to Unix commands");
         }
-        // Non-agent fallback: send one marker command with the base64 payload.
-        // A payload larger than the capture buffer would be truncated and kill
-        // the socket, so reject it with a clear error instead.
-        if item.data.len() > MAX_CAPTURE / 4 * 3 {
-            app.logger.error(&format!(
-                "'{}' is too large for a non-agent upload ({} bytes); deploy the Python agent for large files",
-                item.filename,
-                item.data.len()
-            ));
-            let Some(TaskRun::Upload {
-                files,
-                remote_dir,
-                index,
-                mcp,
-                uploaded,
-                follow_up,
-                ..
-            }) = self.current_task.take()
-            else {
-                return;
-            };
-            self.resume_upload(app, files, remote_dir, index + 1, mcp, uploaded, follow_up);
-            return;
-        }
+        // Non-agent fallback. Small payloads go in one marker command; large
+        // payloads stream in `upload_chunk_size` base64 chunks (Python style).
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&item.data);
         let remote_dir = self.current_task_remote_dir();
         let dest = format!("{}/{}", remote_dir, item.filename);
+        let chunk_cap = app.options.upload_chunk_size.max(4096) * 4 / 3 + 16;
+        if b64.len() > chunk_cap {
+            let temp = format!(
+                "{}/{}.part",
+                remote_dir,
+                util::rand_alpha(8).unwrap_or_default()
+            );
+            let cmd = format!(": > {}", util::shell_quote(&temp));
+            if let Some(TaskRun::Upload { stage, .. }) = self.current_task.as_mut() {
+                *stage = UploadStage::Chunks {
+                    temp_path: temp,
+                    dest_path: dest.clone(),
+                    is_archive: item.is_archive,
+                    remote_dir: remote_dir.clone(),
+                    b64,
+                    offset: 0,
+                };
+            }
+            self.start_marker_exec(
+                app,
+                &cmd,
+                PendingKindTag::Task,
+                app.options.timeout_short,
+                MAX_CAPTURE,
+            );
+            return;
+        }
         let cmd = if item.is_archive {
             format!(
                 "printf '%s' '{}' | base64 -d | tar xzf - -C {}",
@@ -2943,10 +3181,15 @@ impl Session {
         }
         let out = decode_lossy(&job.out).trim_end().to_string();
         let err = decode_lossy(&job.err).trim_end().to_string();
-        if let Some(e) = error {
+        if let Some(e) = &error {
             app.logger.debug(&format!("agent job ended with: {e}"));
         }
         match job.purpose {
+            AgentPurpose::DownloadStream => {
+                // Extract the spooled archive (job already taken).
+                self.finish_download_stream(app, error, job.spool);
+                return;
+            }
             AgentPurpose::Print => {
                 // Output already streamed to stdout; drop the finished task.
                 self.current_task = None;
@@ -2971,8 +3214,9 @@ impl Session {
                                 is_archive,
                                 remote_dir: rdir,
                             } => (temp_path, dest_path, is_archive, rdir),
-                            // Windows fetch stages never reach agent finalize.
-                            UploadStage::WinFetch { .. } => {
+                            // Windows fetch and chunked stages never reach
+                            // agent finalize.
+                            UploadStage::WinFetch { .. } | UploadStage::Chunks { .. } => {
                                 self.current_task = None;
                                 self.drive_tasks(app);
                                 return;

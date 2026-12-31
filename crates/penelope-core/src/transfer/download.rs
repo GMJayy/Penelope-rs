@@ -51,7 +51,12 @@ pub fn extract_download(
         std::fs::write(&out_path, &data)?;
         return Ok(vec![out_path]);
     }
-    let decoder = GzDecoder::new(&data[..]);
+    extract_archive_bytes(&data, dest)
+}
+
+/// Extract a raw tar.gz archive into `dest` with safe traversal rules.
+pub fn extract_archive_bytes(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    let decoder = GzDecoder::new(data);
     let mut archive = tar::Archive::new(decoder);
     let mut files = Vec::new();
     for entry in archive

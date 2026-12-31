@@ -26,8 +26,9 @@ penelope -K 'my-passphrase'
 
 With `-K/--key`, every TLV frame between the host and the embedded Python
 agent (shell input/output, exec, transfers, portfwd streams) is encrypted once
-the agent deploys, using a SHA-256 based stream cipher with a MAC derived from
-the passphrase and a per-session random salt. Plain reverse shells still
+the agent deploys, using ChaCha20-Poly1305 AEAD when the target has a crypto library
+(pycryptodome/cryptography), or a stdlib-only SHA-256 stream cipher fallback;
+keys derive from PBKDF2-HMAC-SHA256 (100k) with a per-session random salt. Plain reverse shells still
 connect and behave normally; sessions on a keyless listener are plaintext as
 before. Note the deployment command itself travels through the victim's shell,
 so the key material is in band at deploy time — inherent to any in-band agent.

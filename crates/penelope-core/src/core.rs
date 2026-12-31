@@ -186,6 +186,8 @@ pub struct App {
     /// Trailing incomplete UTF-8 bytes held between stdin reads.
     #[cfg(unix)]
     input_hold: Vec<u8>,
+    /// Local line editor for the attached Readline session.
+    readline_editor: Option<crate::menu::lineedit::LineEditor>,
     /// Signal flags (Unix registers handlers).
     signals: SignalState,
     /// Last TCP signal sampling time.
@@ -284,6 +286,7 @@ impl App {
             scripted_input: VecDeque::new(),
             #[cfg(unix)]
             input_hold: Vec::new(),
+            readline_editor: None,
             last_signal_sample: None,
             signals,
         };
@@ -809,8 +812,10 @@ impl App {
             return;
         };
         self.terminal.escape_buf.clear();
+        self.terminal.escape_at = None;
         self.terminal.paste_state.clear();
         self.terminal.decoder.reset();
+        self.readline_editor = None;
         let _ = std::io::stdout().write_all(b"\r\n");
         let _ = std::io::stdout().flush();
         if self.sessions.contains_key(&id) {
@@ -1047,29 +1052,15 @@ impl App {
         let session_type = session.session_type;
         match session_type {
             SessionType::Readline => {
+                // Full local line editing (mirrors Python readline_loop):
+                // echo, cursor movement, kill/yank-free basics and history.
                 let keys = self.terminal.decoder.feed(bytes);
                 for key in keys {
-                    match key {
-                        Key::CtrlD => {
-                            self.detach_session();
-                            return;
-                        }
-                        Key::CtrlC => {
-                            self.with_session(id, |app, session| {
-                                session.send_terminal_input(app, b"\x03", true);
-                            });
-                            let _ = std::io::stdout().write_all(b"^C\r\n");
-                            return;
-                        }
-                        _ => {}
+                    self.readline_key_action(key, id);
+                    if self.attached.is_none() {
+                        return;
                     }
                 }
-                let mut editor = LineEditor::new();
-                let text = String::from_utf8_lossy(bytes).into_owned();
-                // Simple line send for Readline sessions: the terminal is in
-                // raw mode so we decode keys ourselves.
-                let _ = &mut editor;
-                self.readline_key_dispatch(id, &text);
             }
             SessionType::Pty | SessionType::Raw => {
                 let escape = self.options.escape.sequence.clone();
@@ -1116,19 +1107,42 @@ impl App {
         }
     }
 
-    fn readline_key_dispatch(&mut self, id: u32, text: &str) {
-        // Best effort: treat bytes as a line when Enter is present.
-        if let Some((line, _)) = text.split_once(['\r', '\n']) {
-            if let Some(session) = self.sessions.get_mut(&id) {
-                session.send_line(line);
+    /// Handle one decoded key for the attached Readline session with local
+    /// line editing and history.
+    fn readline_key_action(&mut self, key: Key, id: u32) {
+        // Take the editor out so the completer can borrow `self`.
+        let mut editor = self.readline_editor.take().unwrap_or_else(|| {
+            let mut e = LineEditor::new();
+            e.set_prompt("");
+            e
+        });
+        let mut completer = |text: &str| crate::menu::complete::complete_line(self, text);
+        let action = editor.handle_key(key, &mut completer);
+        // Keep the editor (with history) except when detaching.
+        if !matches!(action, LineAction::Eof) {
+            self.readline_editor = Some(editor);
+        }
+        match action {
+            LineAction::Continue => {}
+            LineAction::Submit(line) => {
+                let _ = write!(std::io::stdout(), "\r\n");
+                let _ = std::io::stdout().flush();
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.send_line(&line);
+                }
             }
-            let _ = write!(std::io::stdout(), "{line}\r\n");
-            let _ = std::io::stdout().flush();
-        } else if !text.is_empty() {
-            let bytes = text.as_bytes().to_vec();
-            self.with_session(id, |app, session| {
-                session.send_terminal_input(app, &bytes, true);
-            });
+            LineAction::Interrupt => {
+                // Clear the local line and interrupt the remote command.
+                let _ = std::io::stdout().write_all(b"^C\r\n");
+                let _ = std::io::stdout().flush();
+                self.with_session(id, |app, session| {
+                    session.send_terminal_input(app, b"\x03", true);
+                });
+            }
+            LineAction::Eof => {
+                // Ctrl-D on an empty line detaches (readline detach key).
+                self.detach_session();
+            }
         }
     }
 

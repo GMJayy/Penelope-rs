@@ -294,13 +294,16 @@ pub fn cmd_portfwd(app: &mut App, args: &str) -> bool {
             if app.forwardings.is_empty() {
                 app.logger.cmdlog_warning("No Port Forwards to stop...");
             } else {
-                app.forwardings.clear();
+                let ids: Vec<u32> = app.forwardings.keys().copied().collect();
+                for id in ids {
+                    app.stop_portfwd(id);
+                }
                 app.logger.info("Stopped all Port Forwards");
             }
         } else {
             match tokens[1].parse::<u32>() {
-                Ok(id) if app.forwardings.remove(&id).is_some() => {
-                    app.logger.info(&format!("Stopped Port Forward {}", id));
+                Ok(id) if app.forwardings.contains_key(&id) => {
+                    app.stop_portfwd(id);
                 }
                 _ => app.logger.cmdlog_warning("Invalid Port Forward ID"),
             }

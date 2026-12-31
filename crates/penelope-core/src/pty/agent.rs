@@ -26,20 +26,66 @@ fn py_string_literal(value: &str) -> String {
 ///
 /// `python3` selects the Python 3 exec statement (Python 2 uses the legacy
 /// `exec ... in ...` form).
-pub fn agent_source(shell: &str, sh_path: &str, net_buffer_size: usize, python3: bool) -> String {
+#[allow(clippy::too_many_arguments)]
+pub fn agent_source(
+    shell: &str,
+    sh_path: &str,
+    net_buffer_size: usize,
+    python3: bool,
+    crypto: Option<(&str, &[u8; 16])>,
+) -> String {
     let exec_body = if python3 {
         "exec(cmd, globals(), locals())"
     } else {
         "exec cmd in globals(), locals()"
     };
-    let body = AGENT_BODY
+    let mut body = AGENT_BODY
         .replace("__SHELL__", &py_string_literal(shell))
         .replace("__SH__", &py_string_literal(sh_path))
         .replace("__NET_BUF_SIZE__", &net_buffer_size.to_string())
         .replace("__MESSENGER__", MESSENGER_SRC)
         .replace("__STREAM__", STREAM_SRC)
         .replace("__EXEC__", exec_body);
-    format!("{}\n\n{}\n\n{}", MESSENGER_SRC, STREAM_SRC, body)
+    let head = match crypto {
+        Some((pass, salt)) => {
+            body = body
+                .replace("__ENCRYPTED__", "True")
+                .replace("__KEY_PASS__", &py_string_literal(pass))
+                .replace("__KEY_SALT__", &py_bytes_literal(salt))
+                .replace("__CIPHER__", crate::crypto::python_cipher_src());
+            format!(
+                "import hashlib\nSALT = {}\nPASS = {}\nENC_KEY = _sha(b'penelope-enc-v1' + SALT + PASS)\nMAC_KEY = _sha(b'penelope-mac-v1' + SALT + PASS)\n",
+                py_string_literal(&hex_encode(salt)),
+                py_string_literal(pass)
+            )
+        }
+        None => {
+            body = body
+                .replace("__ENCRYPTED__", "False")
+                .replace("__KEY_PASS__", "''")
+                .replace("__KEY_SALT__", "b''")
+                .replace("__CIPHER__", "");
+            String::new()
+        }
+    };
+    format!("{}\n\n{}\n\n{}{}", MESSENGER_SRC, STREAM_SRC, head, body)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn py_bytes_literal(bytes: &[u8]) -> String {
+    let mut out = String::from("b'");
+    for b in bytes {
+        if (0x20..0x7f).contains(b) && *b != 0x27 && *b != b'\\' {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("\\x{:02x}", b));
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Compress and base64-encode agent source for the `-c` deploy command.
@@ -58,14 +104,16 @@ pub fn compressed_agent(source: &str) -> Result<String> {
 ///
 /// The caller prepends `export TERM=xterm-256color; export SHELL=...; ` as the
 /// Python implementation does.
+#[allow(clippy::too_many_arguments)]
 pub fn deploy_command(
     python_bin: &str,
     shell: &str,
     sh_path: &str,
     net_buffer_size: usize,
     python3: bool,
+    crypto: Option<(&str, &[u8; 16])>,
 ) -> Result<String> {
-    let source = agent_source(shell, sh_path, net_buffer_size, python3);
+    let source = agent_source(shell, sh_path, net_buffer_size, python3, crypto);
     let payload = compressed_agent(&source)?;
     let quoted_bin = crate::util::shell_quote(python_bin);
     if python3 {
@@ -97,7 +145,7 @@ mod tests {
 
     #[test]
     fn agent_source_contains_classes_and_substitutions() {
-        let source = agent_source("/bin/bash", "/bin/sh", 32768, true);
+        let source = agent_source("/bin/bash", "/bin/sh", 32768, true, None);
         assert!(template_is_resolved(&source));
         assert!(source.contains("class Messenger:"));
         assert!(source.contains("class Stream:"));
@@ -109,13 +157,28 @@ mod tests {
 
     #[test]
     fn python2_exec_statement_is_used() {
-        let source = agent_source("/bin/sh", "/bin/sh", 1024, false);
+        let source = agent_source("/bin/sh", "/bin/sh", 1024, false, None);
         assert!(source.contains("exec cmd in globals(), locals()"));
     }
 
     #[test]
+    fn crypto_agent_source_embeds_cipher() {
+        let salt = [7u8; 16];
+        let source = agent_source("/bin/bash", "/bin/sh", 32768, true, Some(("pass", &salt)));
+        assert!(!source.contains("__CIPHER__"));
+        assert!(!source.contains("__ENCRYPTED__"));
+        assert!(source.contains("ENCRYPTED = True"));
+        assert!(source.contains("def enc_frame"));
+        assert!(source.contains("ENC_KEY"));
+        let plain = agent_source("/bin/bash", "/bin/sh", 32768, true, None);
+        assert!(plain.contains("ENCRYPTED = False"));
+        assert!(!plain.contains("def enc_frame"));
+    }
+
+    #[test]
     fn deploy_command_round_trips_payload() {
-        let cmd = deploy_command("python3", "/bin/bash", "/bin/sh", 32768, true).expect("cmd");
+        let cmd =
+            deploy_command("python3", "/bin/bash", "/bin/sh", 32768, true, None).expect("cmd");
         assert!(cmd.starts_with("python3 -Wignore -c '"));
         let start = cmd.find("\"").expect("quote") + 1;
         let end = cmd.rfind("\"").expect("quote");
@@ -132,15 +195,23 @@ mod tests {
 
     #[test]
     fn python2_decode_uses_decodestring() {
-        let cmd = deploy_command("python", "/bin/bash", "/bin/sh", 32768, false).expect("cmd");
+        let cmd =
+            deploy_command("python", "/bin/bash", "/bin/sh", 32768, false, None).expect("cmd");
         assert!(cmd.contains("base64.decodestring"));
         assert!(cmd.contains("exec zlib.decompress"));
     }
 
     #[test]
     fn quotes_python_bin_when_needed() {
-        let cmd =
-            deploy_command("/opt/py thon/python3", "/bin/bash", "/bin/sh", 1, true).expect("cmd");
+        let cmd = deploy_command(
+            "/opt/py thon/python3",
+            "/bin/bash",
+            "/bin/sh",
+            1,
+            true,
+            None,
+        )
+        .expect("cmd");
         assert!(cmd.starts_with("'/opt/py thon/python3' -Wignore"));
     }
 }

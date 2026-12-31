@@ -44,6 +44,8 @@ pub struct Options {
     pub no_log: bool,
     /// Keep all state in RAM/temp, nothing persistent.
     pub no_disk: bool,
+    /// Optional passphrase for encrypted agent frames (-K/--key).
+    pub key: Option<String>,
     /// Disable timestamps in logs.
     pub no_timestamps: bool,
     /// Disable colors in log timestamps.
@@ -233,6 +235,7 @@ impl Options {
             payloads: false,
             no_log: false,
             no_disk,
+            key: None,
             no_timestamps: false,
             no_colored_timestamps: false,
             max_maintain: 5,

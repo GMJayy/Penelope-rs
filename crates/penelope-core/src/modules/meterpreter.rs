@@ -145,6 +145,7 @@ impl Module for Meterpreter {
                         }],
                         remote_dir: Some(meta.cwd.clone()),
                         mcp: None,
+                        follow_up: None,
                     },
                 );
                 let handler_cmd = format!(

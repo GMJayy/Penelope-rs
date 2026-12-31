@@ -21,7 +21,8 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>> {
 /// Decode a download and extract it into `dest`.
 ///
 /// Unix downloads are `tar.gz` archives encoded with base64. Windows downloads
-/// are a single file encoded with base64.
+/// are either a zip archive (folder download) or a single file encoded with
+/// base64.
 pub fn extract_download(
     _options: &Options,
     base64_text: &str,
@@ -37,6 +38,9 @@ pub fn extract_download(
         return Err(Error::Transfer("download exceeds size limit".to_string()));
     }
     std::fs::create_dir_all(dest)?;
+    if windows && data.len() > 4 && &data[..2] == b"PK" {
+        return crate::transfer::windows::extract_windows_zip(&data, dest);
+    }
     if windows {
         let name = items
             .first()

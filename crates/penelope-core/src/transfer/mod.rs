@@ -4,3 +4,4 @@ pub mod download;
 pub mod open;
 pub mod upload;
 pub mod url;
+pub mod windows;

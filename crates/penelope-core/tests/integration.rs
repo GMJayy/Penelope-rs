@@ -390,19 +390,25 @@ fn bind_shell_connect_boots() {
             mock_loop(stream, received_tx);
         }
     });
-    let session_id = app
+    // connect is async now; the returned id is a placeholder.
+    let _ = app
         .connect_bind_shell("127.0.0.1", Some(port))
         .expect("connect");
     step_until(
         &mut app,
         |app| {
             app.sessions
-                .get(&session_id)
-                .map(|s| s.ready())
-                .unwrap_or(false)
+                .values()
+                .any(|s| s.ready() && s.source == "bind")
         },
         Duration::from_secs(8),
     );
+    let session_id = app
+        .sessions
+        .values()
+        .find(|s| s.ready() && s.source == "bind")
+        .map(|s| s.id)
+        .expect("bind session");
     let session = app.sessions.get(&session_id).expect("session");
     assert_eq!(session.source, "bind");
     assert_eq!(session.user, "user(1000)");

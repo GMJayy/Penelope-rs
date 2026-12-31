@@ -523,6 +523,11 @@ impl App {
                 }
             }
             if async_used {
+                // Async tool replies arrive separately; do not drop the sync
+                // replies already collected in this batch.
+                if !replies.is_empty() {
+                    let _ = conn.enqueue_http(200, Some(&Value::Array(replies).to_string()));
+                }
                 return;
             }
             if replies.is_empty() {
@@ -890,6 +895,7 @@ impl App {
                         items,
                         remote_dir: remote,
                         mcp: Some(pending),
+                        follow_up: None,
                     });
                 }
                 ToolOutcome::Pending
@@ -938,13 +944,21 @@ impl App {
     }
 
     pub(crate) fn kill_session_now(&mut self, id: u32) {
+        self.run_module_end_hook(id);
+        self.stop_forwardings_for_session(id);
         if let Some(mut session) = self.sessions.remove(&id) {
+            session.fail_pending_mcp(self);
+            let was_ready = session.ready();
+            let host = session.name.clone();
             let _ = self.poll.registry().deregister(&mut session.socket);
             session.shutdown();
             if self.attached == Some(id) {
                 self.attached = None;
             }
             self.logger.warn(&format!("Session {} killed", id));
+            if was_ready {
+                self.maintain_after_death(&host);
+            }
         }
     }
 }

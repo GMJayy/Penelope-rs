@@ -99,7 +99,7 @@ mod terminal_state {
         ORIGINAL
             .get()
             .and_then(|m| m.lock().ok())
-            .and_then(|guard| *guard)
+            .and_then(|guard| guard.clone())
     }
 }
 
@@ -120,7 +120,7 @@ mod terminal_state {
         ORIGINAL
             .get()
             .and_then(|m| m.lock().ok())
-            .and_then(|guard| *guard)
+            .and_then(|guard| guard.clone())
     }
 }
 
@@ -133,7 +133,6 @@ pub fn restore_terminal_static() {
     #[cfg(unix)]
     {
         use nix::sys::termios::{tcsetattr, SetArg};
-        use std::os::fd::AsFd;
         if let Some(original) = terminal_state::get() {
             let stdin = std::io::stdin();
             let _ = tcsetattr(&stdin, SetArg::TCSADRAIN, &original);
@@ -178,7 +177,6 @@ impl TerminalGuard {
             use nix::sys::termios::{
                 tcgetattr, tcsetattr, InputFlags, LocalFlags, SetArg, SpecialCharacterIndices,
             };
-            use std::os::fd::AsFd;
             let stdin = std::io::stdin();
             let original = tcgetattr(&stdin)
                 .map_err(|e| Error::Other(format!("cannot read terminal mode: {e}")))?;

@@ -134,6 +134,8 @@ struct Request {
     path: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// Content-Length exceeded MAX_REQUEST_BODY (answer with 413).
+    too_large: bool,
 }
 
 impl Request {
@@ -146,6 +148,15 @@ impl Request {
 }
 
 impl App {
+    /// Stop a running file server and drop its token registration.
+    pub fn stop_file_server(&mut self, id: u32) {
+        if let Some(server) = self.fileservers.remove(&id) {
+            self.tokens.remove(&server.token.0);
+            drop(server);
+            self.logger.info(&format!("Fileserver #{} stopped", id));
+        }
+    }
+
     /// Start an HTTP file server; returns its id when any item or upload is active.
     #[allow(clippy::too_many_arguments)]
     pub fn start_file_server(
@@ -379,6 +390,10 @@ impl HttpConnection {
     }
 
     fn handle_request(&mut self, app: &mut App, req: Request) {
+        if req.too_large {
+            self.send_error(413, "Payload Too Large");
+            return;
+        }
         let Some(server) = app.fileservers.get(&self.server_id).map(|s| {
             (
                 s.id,
@@ -658,6 +673,7 @@ fn parse_request(inbuf: &mut Vec<u8>) -> Option<Request> {
             path,
             headers,
             body: Vec::new(),
+            too_large: true,
         });
     }
     let body_start = header_end + 4;
@@ -671,6 +687,7 @@ fn parse_request(inbuf: &mut Vec<u8>) -> Option<Request> {
         path,
         headers,
         body,
+        too_large: false,
     })
 }
 

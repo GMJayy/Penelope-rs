@@ -114,6 +114,7 @@ pub fn parse_into(options: &mut Options, args: &[String]) -> Result<Vec<String>,
             Long("keep-bracketed-paste") => options.keep_bracketed_paste = true,
             Short('H') | Long("keep-history") => options.keep_history = true,
             Short('O') | Long("oscp-safe") => options.oscp_safe = true,
+            Short('K') | Long("key") => options.key = Some(value_string(&mut parser)?),
             Long("no-disk") => options.no_disk = true,
             Short('s') | Long("serve") => options.serve = true,
             Long("url-prefix") => options.url_prefix = Some(value_string(&mut parser)?),
@@ -191,6 +192,9 @@ pub fn help_text() -> String {
     );
     text.push_str("  -H, --keep-history            Keep target shell history (do not set HISTFILE=/dev/null)\n");
     text.push_str("  -O, --oscp-safe               Enable OSCP-safe mode\n");
+    text.push_str(
+        "  -K, --key <passphrase>        Encrypt agent TLV frames (plain shells still accepted)\n",
+    );
     text.push_str(
         "  --no-disk                     Keep all state in RAM (tmpfs); nothing persists to disk\n",
     );

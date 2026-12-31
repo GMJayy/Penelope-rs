@@ -11,8 +11,33 @@ use crate::error::{Error, Result};
 use crate::session::UploadFile;
 use crate::transfer::url::{fetch_url, sanitize_filename};
 
+use crate::util::rand_alpha;
+
 /// Maximum total bytes prepared for one upload batch (256 MiB).
 pub const MAX_UPLOAD_TOTAL: usize = 256 * 1024 * 1024;
+
+/// Apply the `upload_random_suffix` naming convention, mirroring Python
+/// `f"{stem}-{rand(8)}{suffix}"` for files and `f"{name}-{rand(8)}"` for
+/// folder archives.
+pub fn apply_random_suffix(filename: &str, is_archive: bool) -> Result<String> {
+    if !is_archive {
+        let stem = match filename.rfind('.') {
+            Some(pos) if pos > 0 => &filename[..pos],
+            _ => filename,
+        };
+        let suffix = match filename.rfind('.') {
+            Some(pos) if pos > 0 => &filename[pos..],
+            _ => "",
+        };
+        return Ok(format!("{}-{}{}", stem, rand_alpha(8)?, suffix));
+    }
+    // Archives keep their extension so target-side extraction still works.
+    let stem = filename
+        .strip_suffix(".tar.gz")
+        .or_else(|| filename.strip_suffix(".tgz"))
+        .unwrap_or(filename);
+    Ok(format!("{}-{}.tar.gz", stem, rand_alpha(8)?))
+}
 
 /// Prepare all upload items into memory. Runs on a worker thread.
 pub fn prepare_upload_items(items: &[String], options: &Options) -> Result<Vec<UploadFile>> {
@@ -32,7 +57,10 @@ pub fn prepare_upload_items(items: &[String], options: &Options) -> Result<Vec<U
                 ));
             }
             out.push(UploadFile {
-                filename: sanitize_filename(&downloaded.filename, "download"),
+                filename: apply_random_suffix(
+                    &sanitize_filename(&downloaded.filename, "download"),
+                    false,
+                )?,
                 data: downloaded.data,
                 is_archive: false,
             });
@@ -58,7 +86,11 @@ pub fn prepare_upload_items(items: &[String], options: &Options) -> Result<Vec<U
                     ));
                 }
                 out.push(UploadFile {
-                    filename: format!("{}.tar.gz", name),
+                    filename: if options.upload_random_suffix {
+                        apply_random_suffix(&format!("{}.tar.gz", name), true)?
+                    } else {
+                        format!("{}.tar.gz", name)
+                    },
                     data,
                     is_archive: true,
                 });
@@ -74,8 +106,14 @@ pub fn prepare_upload_items(items: &[String], options: &Options) -> Result<Vec<U
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".to_string());
+                let sanitized = sanitize_filename(&name, "file");
+                let final_name = if options.upload_random_suffix {
+                    apply_random_suffix(&sanitized, false)?
+                } else {
+                    sanitized
+                };
                 out.push(UploadFile {
-                    filename: sanitize_filename(&name, "file"),
+                    filename: final_name,
                     data,
                     is_archive: false,
                 });
@@ -175,6 +213,17 @@ mod tests {
             .filter_map(|e| e.path().ok().map(|p| p.display().to_string()))
             .collect();
         assert!(names.iter().any(|n| n.contains("folder/a.txt")));
+    }
+
+    #[test]
+    fn random_suffix_preserves_extension() {
+        let name = apply_random_suffix("shell.php", false).expect("suffix");
+        assert!(name.starts_with("shell-") && name.ends_with(".php"));
+        assert_eq!(name.len(), "shell-".len() + 8 + ".php".len());
+        let arc = apply_random_suffix("folder.tar.gz", true).expect("suffix");
+        assert!(arc.starts_with("folder-") && arc.ends_with(".tar.gz"));
+        let noext = apply_random_suffix("data", false).expect("suffix");
+        assert!(noext.starts_with("data-"));
     }
 
     #[test]

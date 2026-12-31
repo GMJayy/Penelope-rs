@@ -25,6 +25,7 @@ Legend: `[x]` implemented and verified (unit/integration test or manual check wh
 - [x] `--keep-bracketed-paste`
 - [x] `-H/--keep-history`
 - [x] `-O/--oscp-safe` - unit tested module gating
+- [x] `-K/--key <passphrase>` - encrypted agent TLV frames (host+agent cipher round-trip unit tested); plain connections unaffected
 - [x] `--no-disk` (ephemeral state, cleanup on exit)
 - [x] `-s/--serve` (HTTP file server mode) - integration + manual check
 - [x] `-prefix/--url-prefix` - integration test
@@ -59,12 +60,12 @@ Legend: `[x]` implemented and verified (unit/integration test or manual check wh
 - [x] Embedded Python target agent (PTY wrapper, TLV protocol) - embedded source assembled and decompressed in unit tests
 - [x] TLV Messenger framing (SHELL=1, RESIZE=2, EXEC=3, STREAM=4, limits) - unit tested
 - [x] Stream multiplexing for exec/transfers - implemented in Session agent jobs (not exercised end-to-end with a real Unix target in automated tests)
-- [ ] Standalone Python download fallback - not implemented; when remote Python is missing the session falls back to Readline (key mapping and URL table exist in `pty/mod.rs` / `modules/urls.rs`)
-- [ ] `.noagent` marker and standalone Python reuse - not implemented
+- [x] Standalone Python download fallback - implemented (libc detection, python-build-standalone archive upload/extract, agent redeploy; verified by unit tests of the URL table and relay pieces; live target check pending a Unix host)
+- [x] `.noagent` marker and standalone Python reuse - implemented (marker written on unresponsive deploy, checked before deploy; `standalone_python` reuse file written and reused)
 - [x] Readline fallback - implemented as local line-based mode
 - [x] Raw fallback
 - [x] Windows targets: cmd/PowerShell readline/raw handling - detection and readline upgrade ported; not exercised against a real Windows target
-- [ ] Windows `upgrade` command uploads ConPtyShell and invokes it - upload is queued, invocation is not implemented
+- [x] Windows `upgrade` command uploads ConPtyShell and invokes it - implemented (upload then `Invoke-ConPtyShell` invocation with the local listener host/port; live Windows check pending)
 - [x] Detach keys: F12 (PTY, configurable), Ctrl-D (Readline), Ctrl-C (Raw)
 - [x] Bracketed paste stripping for raw sessions
 
@@ -87,21 +88,21 @@ Legend: `[x]` implemented and verified (unit/integration test or manual check wh
 - [x] Download remote files (Unix)
 - [x] Download remote folders (Unix, tar.gz+base64; safe extraction tested)
 - [x] Download Unix targets
-- [ ] Download Windows targets - single file through PowerShell is implemented; folder download is not
+- [x] Download Windows targets - implemented (PowerShell zip script served via the HTTP file server, fetched with certutil/curl/WebClient fallbacks, base64 zip extracted locally; single-file path retained)
 - [x] Upload local files (Unix; agent stream or base64 command)
 - [x] Upload local folders (tar.gz pack locally, extract on target)
 - [x] Upload HTTP(S) URLs (worker download then upload)
 - [x] Upload FTP URLs (minimal FTP client; not covered by automated tests)
 - [x] Upload Unix targets
-- [ ] Upload Windows targets - Unix transfer commands are used; PowerShell upload not implemented
-- [ ] Upload random suffix option - `options.upload_random_suffix` is parsed but not applied
+- [x] Upload Windows targets - implemented (zip + batch script served via the HTTP file server; tar.exe / Expand-Archive extraction with DOWNLOAD OK / UNZIP OK verification)
+- [x] Upload random suffix option - applied to uploaded names (`stem-{rand8}{suffix}`, folder archives `{name}-{rand8}.tar.gz`); unit tested
 - [x] `open` command (download and open with host default application)
 - [x] `script` command (in-memory local/URL execution; output streams live on agent sessions, captured then printed on plain shells)
 - [x] `exec` command (print remote output)
 - [x] `spawn` command (new reverse callback shell; bind-session spawn difference documented)
-- [ ] `maintain` command and auto-maintain - command/on-boot spawning exists; respawn on session death is not fully wired
+- [x] `maintain` command and auto-maintain - respawn on session death wired (`maintain_after_death` mirrors Python `kill` -> `maintain`)
 - [x] `upgrade` command (Unix agent path)
-- [ ] `portfwd` local port forwarding - command parses and reports unavailable; tunneling not implemented
+- [x] `portfwd` local port forwarding - implemented for agent sessions (local mio listener, three multiplexed streams per connection, Python relay on the target; `portfwd stop N|*` stops listeners and connections)
 - [x] `cd` remote working directory command
 - [x] `lcd` local working directory command
 - [x] `dir` / `.` open local session/base folder
@@ -148,7 +149,7 @@ Legend: `[x]` implemented and verified (unit/integration test or manual check wh
 - [x] `options.ports = 80,443,445,4444` - unit tested
 - [x] `options.interface`, `download_folder`, `upload_random_suffix`, `default_listener_port` - parsed
 - [x] `paint._colors['name'] = n` - accepted for compatibility; built-in palette retained
-- [ ] Custom Python `Module` classes in rc - not executed without Python; loader warns and Rust `Module` registry is the extension path
+- [ ] Custom Python `Module` classes in rc - infeasible without an embedded Python interpreter; loader warns and the Rust `Module` registry is the extension path
 
 ## Payloads
 
@@ -182,7 +183,7 @@ Legend: `[x]` implemented and verified (unit/integration test or manual check wh
 
 ## Modules
 
-- [ ] Module base trait, category, enabled, lifecycle hooks - `on_session_start` and `on_first_attach` dispatch wired, `on_session_end` dispatch not wired (no built-in module uses hooks)
+- [x] Module base trait, category, enabled, lifecycle hooks - `on_session_start`, `on_first_attach` and `on_session_end` dispatch wired (`on_session_end` runs on kill paths, matching Python)
 - [x] `upload_privesc_scripts`
 - [x] `peass_ng`
 - [x] `lse`
@@ -239,9 +240,9 @@ Legend: `[x]` implemented and verified (unit/integration test or manual check wh
 - [x] `-a/--payloads` on listener start
 - [x] `-l/--interfaces`
 - [x] `-v/--version`
-- [ ] Signal sampling / session signal indicator (RTT/jitter estimation) - not implemented
+- [x] Signal sampling / session signal indicator (RTT/jitter estimation) - implemented (Linux TCP_INFO sampled every 2 s, EWMA smoothing, signal bars + RTT/jitter column in `sessions`)
 - [x] Rc file defaults and `reload`
-- [ ] `options.upload_random_suffix` behavior - option parsed, not applied to upload names
+- [x] `options.upload_random_suffix` behavior - applied to upload names
 - [x] `options.download_folder`
 - [x] `options.proxy` env propagation
 

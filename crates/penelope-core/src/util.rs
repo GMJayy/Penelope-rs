@@ -276,6 +276,52 @@ pub fn decode_lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Map RTT/jitter/loss to a signal quality level (mirrors Python `signal_level`).
+pub fn signal_level(rtt_ms: Option<f64>, loss: bool, jitter_ms: Option<f64>) -> i8 {
+    let Some(rtt) = rtt_ms else {
+        return -1;
+    };
+    let lvl: i8 = if rtt < 30.0 {
+        4
+    } else if rtt < 80.0 {
+        3
+    } else if rtt < 150.0 {
+        2
+    } else {
+        1
+    };
+    let unstable = loss || (jitter_ms.unwrap_or(0.0) > 30.0);
+    (lvl - if unstable { 1 } else { 0 }).max(1)
+}
+
+/// Render signal bars for the sessions table (mirrors Python `signal_bars`).
+pub fn signal_bars(level: i8) -> String {
+    let glyphs = ['▁', '▃', '▅', '▇'];
+    if level < 0 {
+        return paint(" ···", color::DARKGREY);
+    }
+    let colors = [
+        color::DARKGREY,
+        color::RED,
+        color::ORANGE,
+        color::YELLOW,
+        color::GREEN,
+    ];
+    let idx = (level as usize).min(colors.len() - 1);
+    let active = colors[idx];
+    glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            if i < level as usize {
+                paint(&g.to_string(), active)
+            } else {
+                paint(&g.to_string(), color::DARKGREY)
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +355,18 @@ mod tests {
         let b = random_token(16).expect("token");
         assert_eq!(a.len(), 22);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn signal_levels_match_python() {
+        assert_eq!(signal_level(None, false, None), -1);
+        assert_eq!(signal_level(Some(10.0), false, None), 4);
+        assert_eq!(signal_level(Some(10.0), true, None), 3);
+        assert_eq!(signal_level(Some(50.0), false, None), 3);
+        assert_eq!(signal_level(Some(100.0), false, Some(40.0)), 1);
+        assert_eq!(signal_level(Some(200.0), false, None), 1);
+        assert_eq!(signal_bars(-1), paint(" ···", color::DARKGREY));
+        assert_eq!(signal_bars(4).matches(color::GREEN).count(), 4);
+        assert_eq!(signal_bars(2).matches(color::DARKGREY).count(), 2);
     }
 }

@@ -16,13 +16,29 @@ except:
 
 SHELL = __SHELL__
 NET_BUF_SIZE = __NET_BUF_SIZE__
+import hashlib
+ENCRYPTED = __ENCRYPTED__
+
+def _sha(data):
+    return hashlib.sha256(data).digest()
+
+__CIPHER__
+
+if ENCRYPTED:
+    _encbuf = bytearray()
+else:
+    _encbuf = None
+
 __MESSENGER__
 __STREAM__
 
 def respond(_value, _type=Messenger.STREAM):
 	wlock.acquire()
+	_msg = Messenger.message(_type, _value)
+	if ENCRYPTED:
+		_msg = enc_frame(_msg)
 	outbuf.seek(0, 2)
-	outbuf.write(Messenger.message(_type, _value))
+	outbuf.write(_msg)
 	if not pty.STDOUT_FILENO in wlist:
 		wlist.append(pty.STDOUT_FILENO)
 		os.write(control_in, "1".encode())
@@ -109,6 +125,22 @@ try:
 					rlist.remove(pty.STDIN_FILENO)
 					break
 
+				if ENCRYPTED and data:
+					_encbuf.extend(data)
+					_plain = bytearray()
+					while len(_encbuf) >= 4:
+						_total = struct.unpack('!I', bytes(_encbuf[:4]))[0]
+						if _total < 32 or _total > 4194304:
+							_encbuf.pop(0)
+							continue
+						if len(_encbuf) < 4 + _total:
+							break
+						_rec = bytes(_encbuf[4:4 + _total])
+						del _encbuf[:4 + _total]
+						_f = dec_frame(_rec)
+						if _f is not None:
+							_plain.extend(_f)
+					data = bytes(_plain)
 				messages = messenger.feed(data)
 				for _type, _value in messages:
 					if _type == Messenger.SHELL:

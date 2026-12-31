@@ -34,6 +34,7 @@ pub fn cmd_sessions(app: &mut App, args: &str) -> bool {
             paint("Source", color::CYAN),
             paint("Recv", color::CYAN),
             paint("Sent", color::CYAN),
+            paint("Signal", color::CYAN),
         ];
         let mut rows = Vec::new();
         for id in ids {
@@ -64,6 +65,19 @@ pub fn cmd_sessions(app: &mut App, args: &str) -> bool {
                 source,
                 size_str(session.bytes_received),
                 size_str(session.bytes_sent),
+                {
+                    let mut sig = crate::util::signal_bars(session.signal);
+                    if let Some(rtt) = session.rtt_ms {
+                        let jit = session
+                            .jitter_ms
+                            .filter(|j| *j > 0.0)
+                            .map(|j| format!("±{j:.0}"))
+                            .unwrap_or_default();
+                        sig.push(' ');
+                        sig.push_str(&paint(&format!("{rtt:.0}{jit}ms"), color::DARKGREY));
+                    }
+                    sig
+                },
             ]);
         }
         println!("\n{}\n", render_table(&header, &rows, " | "));

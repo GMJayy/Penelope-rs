@@ -12,6 +12,9 @@ description = "Rust port of the Penelope shell handler (CLI)"
 name = "penelope"
 path = "src/main.rs"
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["fs"] }
+
 [dependencies]
 penelope-core = { path = "../penelope-core" }
 

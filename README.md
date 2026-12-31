@@ -18,6 +18,21 @@ This Rust port is a derivative work and is licensed under the same terms.
 This port mirrors the behavior of version 0.21.13, the version of the Python
 project used as the functional baseline.
 
+## Encrypted agent channel
+
+```bash
+penelope -K 'my-passphrase'
+```
+
+With `-K/--key`, every TLV frame between the host and the embedded Python
+agent (shell input/output, exec, transfers, portfwd streams) is encrypted once
+the agent deploys, using a SHA-256 based stream cipher with a MAC derived from
+the passphrase and a per-session random salt. Plain reverse shells still
+connect and behave normally; sessions on a keyless listener are plaintext as
+before. Note the deployment command itself travels through the victim's shell,
+so the key material is in band at deploy time — inherent to any in-band agent.
+
+## Contents
 ## Contents
 
 - [Implementation status](#implementation-status) — what is done vs original Python 0.21.13
@@ -44,17 +59,17 @@ Python 0.21.13:
 
 | Feature | Original Python 0.21.13 | Rust port | Notes |
 |---|---|---|---|
-| `upload_random_suffix` | implemented (`randomize_fname=options.upload_random_suffix` in `upload`) | parsed, not applied | option exists, filename suffix not applied |
-| `maintain` auto-respawn | implemented (`Session::maintain()`, called on boot and when host count < `options.maintain`) | partial | `maintain` command and on-boot spawn exist; respawn on session death not fully wired |
-| `on_session_end` module hook | implemented (`module.on_session_end` in session close) | not wired | `on_session_start` and `on_first_attach` dispatched |
-| `portfwd` local forwarding | implemented (`do_portfwd`, `Session::portfwd`, forward registry, `portfwd stop`) | parse only | command reports unavailable |
-| Standalone Python fallback | implemented (`_deploy_standalone_python`, standalone archive download/extract) | not implemented | falls back to Readline when remote Python missing |
-| `.noagent` marker + reuse | implemented (`.noagent` marker, `standalone_python` file reuse) | not implemented | relies on agent deploy each session |
-| Windows folder download | implemented (`download()` handles Windows targets) | single file only (PowerShell) | folder download missing |
-| Windows upload | implemented (`upload()` handles Windows targets) | not implemented | uses Unix transfer commands |
-| Windows `upgrade` (ConPtyShell) | implemented (upload + `Invoke-ConPtyShell` invocation) | partial | upload queued, invocation missing |
-| RTT/jitter signal sampling | implemented (`sample_signals` thread, `session.tcp_signal()`, signal bars in `sessions` table) | not implemented | `sessions` table omits Signal column |
-| Custom Python `Module` in `peneloperc` | implemented (executes Python rc, subclasses `Module`) | not feasible | needs embedded Python interpreter; Rust `Module` registry is extension path |
+| `upload_random_suffix` | implemented | implemented | `stem-{rand8}{suffix}` naming, unit tested |
+| `maintain` auto-respawn | implemented | implemented | respawn on session death wired |
+| `on_session_end` module hook | implemented | implemented | dispatched on kill paths |
+| `portfwd` local forwarding | implemented | implemented | agent sessions; multiplexed streams + target relay |
+| Standalone Python fallback | implemented | implemented | libc detection, python-build-standalone archive, agent redeploy |
+| `.noagent` marker + reuse | implemented | implemented | marker written on unresponsive deploy; `standalone_python` reuse |
+| Windows folder download | implemented | implemented | PowerShell zip script via HTTP file server, zip extracted locally |
+| Windows upload | implemented | implemented | zip + batch via HTTP file server, tar.exe / Expand-Archive |
+| Windows `upgrade` (ConPtyShell) | implemented | implemented | upload then `Invoke-ConPtyShell` invocation |
+| RTT/jitter signal sampling | implemented | implemented | Linux TCP_INFO sampling, Signal column in `sessions` |
+| Custom Python `Module` in `peneloperc` | implemented | not feasible | needs embedded Python interpreter; Rust `Module` registry is extension path |
 
 **Same as upstream (unimplemented in both)**: encryption, remote port
 forwarding, SOCKS/HTTP proxy, team server, HTTPS/DNS agents.

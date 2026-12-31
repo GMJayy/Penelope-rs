@@ -5,7 +5,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mio::net::TcpStream;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -48,6 +48,10 @@ pub enum TokenKind {
     McpListener,
     /// MCP HTTP connection.
     McpConn(u64),
+    /// Port forwarding local listener.
+    PortFwdListener(u32),
+    /// Port forwarding local client connection.
+    PortFwdConn(u64),
 }
 
 /// Terminal input state.
@@ -60,6 +64,8 @@ pub struct TerminalState {
     pub decoder: KeyDecoder,
     /// Escape-sequence matching buffer for PTY detach keys.
     pub escape_buf: Vec<u8>,
+    /// When the escape buffer first held bytes (flush partial holds).
+    pub escape_at: Option<Instant>,
     /// Streaming bracketed-paste stripping state for raw sessions.
     pub paste_state: Vec<u8>,
     #[cfg(windows)]
@@ -81,6 +87,27 @@ pub struct PortForward {
     pub rhost: String,
     /// Remote port.
     pub rport: u16,
+    /// Poll token of the local listener.
+    pub token: Token,
+}
+
+/// A local client connection of a port forwarding.
+pub struct PortFwdConn {
+    /// Client socket.
+    pub socket: TcpStream,
+    /// Forwarding id this connection belongs to.
+    pub fwd_id: u32,
+    /// Session serving this connection.
+    pub session_id: u32,
+    /// Agent stdin stream id (client -> target).
+    pub stdin_id: [u8; 2],
+    /// Pending data from the target waiting to be written to the client.
+    pub outbuf: Vec<u8>,
+    /// Whether WRITABLE interest is registered.
+    pub write_interest: bool,
+    /// Set when the target stream closed and the client should be closed
+    /// after the outbuf is drained.
+    pub remote_closed: bool,
 }
 
 /// Signal flags (Unix) used by the event loop.
@@ -149,10 +176,18 @@ pub struct App {
     pub interactive: bool,
     /// Connection id counter.
     pub next_conn_id: u64,
+    /// Local client connections of port forwardings.
+    pub portfwd_conns: HashMap<u64, PortFwdConn>,
+    /// Local listeners of port forwardings.
+    pub portfwd_listeners: HashMap<u32, mio::net::TcpListener>,
     /// Scripted input queue for tests/non-interactive runs.
     pub scripted_input: VecDeque<u8>,
+    /// Trailing incomplete UTF-8 bytes held between stdin reads.
+    input_hold: Vec<u8>,
     /// Signal flags (Unix registers handlers).
     signals: SignalState,
+    /// Last TCP signal sampling time.
+    last_signal_sample: Option<Instant>,
 }
 
 impl App {
@@ -186,6 +221,7 @@ impl App {
             raw: false,
             decoder: KeyDecoder::new(),
             escape_buf: Vec::new(),
+            escape_at: None,
             paste_state: Vec::new(),
             #[cfg(windows)]
             win_rx: None,
@@ -227,6 +263,8 @@ impl App {
             next_session_id: 1,
             fileservers: HashMap::new(),
             http_conns: HashMap::new(),
+            portfwd_conns: HashMap::new(),
+            portfwd_listeners: HashMap::new(),
             next_fileserver_id: 1,
             mcp: None,
             mcp_conns: HashMap::new(),
@@ -242,6 +280,8 @@ impl App {
             interactive,
             next_conn_id: 1,
             scripted_input: VecDeque::new(),
+            input_hold: Vec::new(),
+            last_signal_sample: None,
             signals,
         };
         if app.interactive {
@@ -353,6 +393,29 @@ impl App {
         let port = port
             .filter(|p| *p != 0)
             .unwrap_or(self.options.default_listener_port);
+        // Hostnames resolve on the worker pool; IP literals bind immediately.
+        let is_literal = translated.parse::<std::net::IpAddr>().is_ok();
+        if !is_literal {
+            let host_s = translated.clone();
+            let submitted = self.worker.submit(move || {
+                let resolved = crate::net::resolve_addr(&host_s, port);
+                Box::new(move |app: &mut App| match resolved {
+                    Ok(addr) => {
+                        let ip = addr.ip().to_string();
+                        if let Err(e) = app.add_listener(&ip, Some(port), jump.clone()) {
+                            app.logger.error(&format!("listener bind failed: {e}"));
+                        }
+                    }
+                    Err(e) => {
+                        app.logger.error(&format!("listener bind failed: {e}"));
+                    }
+                })
+            });
+            if !submitted {
+                return Err(Error::Other("worker queue is full".to_string()));
+            }
+            return Ok(0);
+        }
         let id = self.next_listener_id;
         self.next_listener_id += 1;
         let token = self.alloc_token(TokenKind::Listener(id));
@@ -462,6 +525,19 @@ impl App {
             &self.options,
         );
         session.begin(self);
+        // boot probe bytes may already be queued; ensure WRITABLE interest if
+        // the first write was partial (sessions start READABLE-only).
+        if !session.outbuf.is_empty() && !session.write_interest {
+            let interest = Interest::READABLE | Interest::WRITABLE;
+            if self
+                .poll
+                .registry()
+                .reregister(&mut session.socket, session.token, interest)
+                .is_ok()
+            {
+                session.write_interest = true;
+            }
+        }
         self.sessions.insert(id, session);
         Ok(id)
     }
@@ -471,15 +547,33 @@ impl App {
         let port = port
             .filter(|p| *p != 0)
             .unwrap_or(self.options.default_bindshell_port);
-        let stream = crate::net::connect_bind(host, port, Duration::from_secs(8))?;
-        let peer = match stream.peer_addr() {
-            Ok(addr) => addr,
-            Err(_) => crate::net::resolve_addr(host, port)?,
-        };
-        let local = stream.local_addr().ok();
         self.logger
             .info(&format!("Connecting to bind shell on {}:{}", host, port));
-        self.spawn_session(stream, peer, local, None, "bind", None)
+        // DNS + connect run on the worker pool so the event loop never blocks.
+        let host_s = host.to_string();
+        let submitted = self.worker.submit(move || {
+            let result = crate::net::connect_bind(&host_s, port, Duration::from_secs(8));
+            Box::new(move |app: &mut App| match result {
+                Ok(stream) => {
+                    let peer = stream.peer_addr().ok();
+                    let local = stream.local_addr().ok();
+                    let Some(peer) = peer else {
+                        app.logger.error("connected stream has no peer address");
+                        return;
+                    };
+                    if let Err(e) = app.spawn_session(stream, peer, local, None, "bind", None) {
+                        app.logger.error(&format!("bind shell session failed: {e}"));
+                    }
+                }
+                Err(e) => {
+                    app.logger.error(&format!("connect failed: {e}"));
+                }
+            })
+        });
+        if !submitted {
+            return Err(Error::Other("worker queue is full".to_string()));
+        }
+        Ok(0)
     }
 
     /// Adopt an already connected standard library stream (library API).
@@ -574,6 +668,25 @@ impl App {
         self.modules = modules;
     }
 
+    /// Run `on_session_end` module hooks before a session is killed.
+    pub fn run_module_end_hook(&mut self, session_id: u32) {
+        let modules = std::mem::take(&mut self.modules);
+        let names: Vec<String> = modules
+            .all()
+            .iter()
+            .filter(|m| m.enabled() && m.on_session_end())
+            .map(|m| m.name().to_string())
+            .collect();
+        for name in names {
+            if let Some(module) = modules.get(&name) {
+                if let Err(e) = module.run(self, session_id, "") {
+                    self.logger.error(&format!("module hook failed: {e}"));
+                }
+            }
+        }
+        self.modules = modules;
+    }
+
     /// Attach the terminal to a session.
     pub fn attach_session(&mut self, id: u32) -> bool {
         if self.attached.is_some() {
@@ -618,13 +731,72 @@ impl App {
         self.terminal.escape_buf.clear();
         self.terminal.paste_state.clear();
         self.terminal.decoder.reset();
-        self.write_attached_raw(&last_lines);
+        self.write_attached_raw(&Self::replay_lines(&last_lines, self.options.attach_lines));
         if session_type == SessionType::Pty {
             if let Some(session) = self.sessions.get_mut(&id) {
                 session.on_host_resize();
             }
         }
         true
+    }
+
+    /// Keep only the last `n` lines of the replay buffer (Python `attach_lines`).
+    fn replay_lines(data: &[u8], n: usize) -> Vec<u8> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let last_nl = data.iter().rposition(|&b| b == b'\n');
+        let Some(last_nl) = last_nl else {
+            return data.to_vec();
+        };
+        let mut count = 0usize;
+        let mut start = 0usize;
+        let mut i = last_nl;
+        while i > 0 {
+            if data[i - 1] == b'\n' {
+                count += 1;
+                if count == n {
+                    start = i;
+                    break;
+                }
+            }
+            i -= 1;
+        }
+        if count < n {
+            start = 0;
+        }
+        data[start..].to_vec()
+    }
+
+    /// Length of the leading complete UTF-8 portion of `bytes`.
+    fn utf8_complete_len(bytes: &[u8]) -> usize {
+        let len = bytes.len();
+        let mut back = 1usize;
+        while back <= 4 && back < len {
+            let b = bytes[len - back];
+            if b & 0x80 == 0 {
+                return len;
+            }
+            if b & 0xE0 == 0xC0 && back >= 2 {
+                return len;
+            }
+            if b & 0xF0 == 0xE0 && back >= 3 {
+                return len;
+            }
+            if b & 0xF8 == 0xF0 && back >= 4 {
+                return len;
+            }
+            if b & 0xC0 == 0x80 {
+                back += 1;
+                continue;
+            }
+            break;
+        }
+        if back > 4 {
+            // Invalid leading byte far back; drop nothing.
+            return len;
+        }
+        len - (back - 1).min(len)
     }
 
     /// Detach the terminal from the currently attached session.
@@ -640,6 +812,14 @@ impl App {
         if self.sessions.contains_key(&id) {
             self.logger.warn("Session detached");
             self.menu.set_selected(Some(id));
+            // Resync the cached remote cwd after detaching (Python sync_cwd).
+            self.with_session(id, |_, session| {
+                if session.agent {
+                    session.push_task(Task::ChangeCwd {
+                        path: ".".to_string(),
+                    });
+                }
+            });
         } else if self.options.single_session && self.sessions.is_empty() {
             self.logger
                 .info("Penelope exited due to Single Session mode");
@@ -701,7 +881,39 @@ impl App {
         }
     }
 
-    fn on_session_closed(&mut self, id: u32, _session: Session) {
+    /// Respawn a shell on `host` to satisfy `maintain` after a session of
+    /// that host died (mirrors Python `Session.kill` -> `maintain`).
+    pub fn maintain_after_death(&mut self, host: &str) {
+        if self.options.maintain <= 1 || host.is_empty() {
+            return;
+        }
+        let count = self
+            .sessions
+            .values()
+            .filter(|s| s.ready() && s.name == host)
+            .count() as i64;
+        if count >= self.options.maintain {
+            return;
+        }
+        // Python uses hosts[-1]: the last session of the host spawns.
+        let candidate = self
+            .sessions
+            .values()
+            .filter(|s| s.ready() && s.name == host)
+            .map(|s| s.id)
+            .max();
+        if let Some(id) = candidate {
+            self.logger.warn(&format!(
+                " --- Session {} is trying to maintain {} active shells on {} ---",
+                id, self.options.maintain, host
+            ));
+            self.with_session(id, |_, session| session.push_spawn(None, None));
+        }
+    }
+
+    fn on_session_closed(&mut self, id: u32, mut _session: Session) {
+        // Complete MCP pendings so clients never hang on a dead session.
+        _session.fail_pending_mcp(self);
         if self.attached == Some(id) {
             self.attached = None;
             let _ = std::io::stdout().write_all(b"\r\n");
@@ -717,6 +929,48 @@ impl App {
             self.logger
                 .info("Penelope exited due to Single Session mode");
             self.request_stop();
+            return;
+        }
+        let host = _session.name.clone();
+        let was_ready = _session.ready();
+        self.stop_forwardings_for_session(id);
+        if was_ready {
+            self.maintain_after_death(&host);
+        }
+    }
+
+    /// Sample per-session TCP signal metrics every two seconds
+    /// (mirrors Python `sample_signals`).
+    fn sample_signals(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_signal_sample {
+            if now.duration_since(last) < Duration::from_secs(2) {
+                return;
+            }
+        }
+        self.last_signal_sample = Some(now);
+        let ids: Vec<u32> = self.sessions.keys().copied().collect();
+        for id in ids {
+            let Some(mut session) = self.take_session(id) else {
+                continue;
+            };
+            if let Some((rtt, jitter, retrans)) = session.tcp_signal() {
+                let loss = match session.last_retrans {
+                    Some(prev) => retrans > prev,
+                    None => false,
+                };
+                session.last_retrans = Some(retrans);
+                session.rtt_ms = Some(match session.rtt_ms {
+                    None => rtt,
+                    Some(prev) => 0.7 * prev + 0.3 * rtt,
+                });
+                session.jitter_ms = Some(match session.jitter_ms {
+                    None => jitter,
+                    Some(prev) => 0.7 * prev + 0.3 * jitter,
+                });
+                session.signal = crate::util::signal_level(session.rtt_ms, loss, session.jitter_ms);
+            }
+            self.put_session(id, session);
         }
     }
 
@@ -816,10 +1070,14 @@ impl App {
             SessionType::Pty | SessionType::Raw => {
                 let escape = self.options.escape.sequence.clone();
                 self.terminal.escape_buf.extend_from_slice(bytes);
+                if !self.terminal.escape_buf.is_empty() && self.terminal.escape_at.is_none() {
+                    self.terminal.escape_at = Some(Instant::now());
+                }
                 // Match the detach sequence only when the buffer is exactly (or
                 // ends with) the configured escape sequence.
                 if !escape.is_empty() && self.terminal.escape_buf == escape {
                     self.terminal.escape_buf.clear();
+                    self.terminal.escape_at = None;
                     self.detach_session();
                     return;
                 }
@@ -830,11 +1088,10 @@ impl App {
                     return;
                 }
                 let data = std::mem::take(&mut self.terminal.escape_buf);
+                self.terminal.escape_at = None;
                 if session_type == SessionType::Raw {
-                    if data.contains(&0x03) {
-                        self.detach_session();
-                        return;
-                    }
+                    // Ctrl-C is forwarded to the raw shell like upstream; the
+                    // detach key (F12 / escape) is the only detach path.
                     let filtered = if self.options.keep_bracketed_paste {
                         data
                     } else {
@@ -872,25 +1129,31 @@ impl App {
     }
 
     fn strip_bracketed_paste(&mut self, data: &[u8]) -> Vec<u8> {
+        const START: &[u8] = b"\x1b[200~";
+        const END: &[u8] = b"\x1b[201~";
         let mut out = Vec::with_capacity(data.len());
         let mut combined = std::mem::take(&mut self.terminal.paste_state);
         combined.extend_from_slice(data);
         let mut index = 0usize;
         while index < combined.len() {
-            if combined[index..].starts_with(b"\x1b[200~")
-                || combined[index..].starts_with(b"\x1b[201~")
-            {
+            if combined[index..].starts_with(START) || combined[index..].starts_with(END) {
                 index += 6;
-            } else {
-                out.push(combined[index]);
-                index += 1;
+                continue;
             }
+            // Hold back any prefix (1-5 bytes) of a start/end marker that
+            // straddles the read boundary, like the Python prefix table.
+            let remaining = &combined[index..];
+            let is_prefix =
+                remaining.len() < 6 && (START.starts_with(remaining) || END.starts_with(remaining));
+            if is_prefix {
+                break;
+            }
+            out.push(combined[index]);
+            index += 1;
         }
-        let keep_from = out.len().saturating_sub(5);
-        let tail = out[keep_from..].to_vec();
-        if tail.len() == 5 && (b"\x1b[200~".starts_with(&tail) || b"\x1b[201~".starts_with(&tail)) {
-            self.terminal.paste_state = tail;
-            out.truncate(keep_from);
+        // Stash the held prefix for the next read.
+        if index < combined.len() {
+            self.terminal.paste_state = combined[index..].to_vec();
         }
         out
     }
@@ -966,6 +1229,10 @@ impl App {
     /// Kill everything and clean up (mirrors Core.stop()).
     pub fn shutdown(&mut self) {
         self.options.maintain = 0;
+        let fwd_ids: Vec<u32> = self.forwardings.keys().copied().collect();
+        for id in fwd_ids {
+            self.stop_portfwd(id);
+        }
         if !self.sessions.is_empty() {
             self.logger.warn("Killing sessions...");
             let ids: Vec<u32> = self.sessions.keys().copied().collect();
@@ -1062,6 +1329,25 @@ impl App {
         self.drain_workers();
         self.drain_windows_input();
         self.tick_sessions();
+        self.sample_signals();
+        self.flush_stale_escape();
+    }
+
+    /// Flush escape bytes held too long so keystrokes are never swallowed.
+    fn flush_stale_escape(&mut self) {
+        let Some(t) = self.terminal.escape_at else {
+            return;
+        };
+        if Instant::now().duration_since(t) <= Duration::from_millis(1000) {
+            return;
+        }
+        self.terminal.escape_at = None;
+        let data = std::mem::take(&mut self.terminal.escape_buf);
+        if let Some(id) = self.attached {
+            if !data.is_empty() {
+                self.with_session(id, |_, session| session.send_bytes(&data));
+            }
+        }
     }
 
     fn dispatch_token(&mut self, token: Token, readable: bool, writable: bool) {
@@ -1091,6 +1377,12 @@ impl App {
                 }
             }
             TokenKind::McpConn(conn_id) => self.mcp_event(conn_id, readable, writable),
+            TokenKind::PortFwdListener(id) => {
+                if readable {
+                    self.portfwd_accept(id);
+                }
+            }
+            TokenKind::PortFwdConn(conn_id) => self.portfwd_event(conn_id, readable, writable),
         }
     }
 
@@ -1102,6 +1394,7 @@ impl App {
             if writable && !session.closed {
                 session.flush_outbuf();
             }
+            session.pump_upload_stream();
             self.put_session(id, session);
         }
     }
@@ -1118,7 +1411,7 @@ impl App {
         let mut buf = [0u8; 8192];
         let mut data = Vec::new();
         loop {
-            match nix::unistd::read(0, &mut buf) {
+            match nix::unistd::read(std::io::stdin(), &mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     data.extend_from_slice(&buf[..n]);
@@ -1131,7 +1424,14 @@ impl App {
             }
         }
         if !data.is_empty() {
-            self.feed_terminal_input(&data);
+            // Hold back an incomplete UTF-8 sequence at the read boundary so
+            // multibyte characters split across reads are not mangled.
+            self.input_hold.extend_from_slice(&data);
+            let complete = Self::utf8_complete_len(&self.input_hold);
+            let feed: Vec<u8> = self.input_hold.drain(..complete).collect();
+            if !feed.is_empty() {
+                self.feed_terminal_input(&feed);
+            }
         }
     }
 
@@ -1274,6 +1574,7 @@ impl App {
                         files,
                         remote_dir: remote,
                         mcp: None,
+                        follow_up: None,
                     },
                 ),
                 Err(e) => app.logger.error(&format!("module download failed: {e}")),
@@ -1326,22 +1627,329 @@ impl App {
         rhost: &str,
         rport: u16,
     ) {
-        let _ = (rhost, rport);
+        let agent = self
+            .sessions
+            .get(&session_id)
+            .map(|s| s.agent)
+            .unwrap_or(false);
+        if !agent {
+            self.logger
+                .error("portfwd requires a session with the Python agent deployed");
+            return;
+        }
+        let bind_host = if lhost.is_empty() { "127.0.0.1" } else { lhost };
+        // Resolve hostnames on the worker pool; IP literals bind immediately.
+        let parsed = if let Ok(ip) = bind_host.parse::<std::net::IpAddr>() {
+            Some(std::net::SocketAddr::new(ip, lport))
+        } else {
+            None
+        };
+        let addr = match parsed {
+            Some(a) => a,
+            None => {
+                let host_s = bind_host.to_string();
+                let rhost_s = rhost.to_string();
+                let submitted = self.worker.submit(move || {
+                    let resolved = crate::net::resolve_addr(&host_s, lport);
+                    Box::new(move |app: &mut App| match resolved {
+                        Ok(addr) => app.finish_start_portfwd(session_id, addr, &rhost_s, rport),
+                        Err(e) => {
+                            app.logger.error(&format!("portfwd bind failed: {e}"));
+                        }
+                    })
+                });
+                if !submitted {
+                    self.logger
+                        .error("portfwd bind failed: worker queue is full");
+                }
+                return;
+            }
+        };
+        self.finish_start_portfwd(session_id, addr, rhost, rport);
+    }
+
+    /// Bind the local port forwarding listener once the address is known.
+    fn finish_start_portfwd(
+        &mut self,
+        session_id: u32,
+        addr: std::net::SocketAddr,
+        rhost: &str,
+        rport: u16,
+    ) {
+        let bind_host = addr.ip().to_string();
+        let lport = addr.port();
+        let agent = self
+            .sessions
+            .get(&session_id)
+            .map(|s| s.agent)
+            .unwrap_or(false);
+        if !agent {
+            self.logger
+                .error("portfwd requires a session with the Python agent deployed");
+            return;
+        }
         let id = self.next_forward_id;
+        self.next_forward_id += 1;
+        let mut socket = match mio::net::TcpListener::bind(addr) {
+            Ok(s) => s,
+            Err(e) => {
+                self.logger.error(&format!("portfwd bind failed: {e}"));
+                return;
+            }
+        };
+        let token = self.alloc_token(TokenKind::PortFwdListener(id));
+        if let Err(e) = self
+            .poll
+            .registry()
+            .register(&mut socket, token, Interest::READABLE)
+        {
+            self.tokens.remove(&token.0);
+            self.logger.error(&format!("portfwd register failed: {e}"));
+            return;
+        }
+        self.portfwd_listeners.insert(id, socket);
         self.forwardings.insert(
             id,
             PortForward {
                 id,
                 session_id,
-                lhost: lhost.to_string(),
+                lhost: bind_host.to_string(),
                 lport,
-                rhost: String::new(),
-                rport: 0,
+                rhost: rhost.to_string(),
+                rport,
+                token,
             },
         );
-        self.logger
-            .warn("portfwd: tunneling is not available in this build; forwarding request rejected");
-        self.forwardings.remove(&id);
+        self.logger.info(&format!(
+            "Setup Port Forwarding: {bind_host}:{lport} -> {rhost}:{rport}"
+        ));
+    }
+
+    /// Stop a port forwarding and close its local connections.
+    pub fn stop_portfwd(&mut self, id: u32) {
+        let Some(fwd) = self.forwardings.remove(&id) else {
+            return;
+        };
+        self.logger.warn(&format!(
+            "Stopping Port Forwarding: {}:{} -> {}:{}",
+            fwd.lhost, fwd.lport, fwd.rhost, fwd.rport
+        ));
+        self.tokens.remove(&fwd.token.0);
+        self.portfwd_listeners.remove(&id);
+        let conn_ids: Vec<u64> = self
+            .portfwd_conns
+            .iter()
+            .filter(|(_, c)| c.fwd_id == id)
+            .map(|(cid, _)| *cid)
+            .collect();
+        for cid in conn_ids {
+            self.close_portfwd_conn(cid);
+        }
+    }
+
+    /// Stop every forwarding of a session (used when the session dies).
+    pub fn stop_forwardings_for_session(&mut self, session_id: u32) {
+        let ids: Vec<u32> = self
+            .forwardings
+            .iter()
+            .filter(|(_, f)| f.session_id == session_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.stop_portfwd(id);
+        }
+    }
+
+    /// Accept a local client on a forwarding listener and open the tunnel.
+    fn portfwd_accept(&mut self, fwd_id: u32) {
+        loop {
+            let mut accepted = None;
+            if let Some(listener) = self.portfwd_listeners.get_mut(&fwd_id) {
+                match listener.accept() {
+                    Ok((socket, _)) => accepted = Some(socket),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {}
+                }
+            }
+            let Some(socket) = accepted else {
+                return;
+            };
+            let Some(fwd) = self.forwardings.get(&fwd_id).cloned() else {
+                return;
+            };
+            self.open_portfwd_tunnel(&fwd, socket);
+        }
+    }
+
+    /// Set up stream multiplexing and the target relay for one client.
+    fn open_portfwd_tunnel(&mut self, fwd: &PortForward, socket: mio::net::TcpStream) {
+        let conn_id = self.next_conn_id;
+        self.next_conn_id += 1;
+        let token = self.alloc_token(TokenKind::PortFwdConn(conn_id));
+        let session_id = fwd.session_id;
+        let (rhost, rport, buf_size) = (
+            fwd.rhost.clone(),
+            fwd.rport,
+            self.options.network_buffer_size,
+        );
+        let mut conn_data = None;
+        self.with_session(session_id, |app, session| {
+            match session.open_portfwd_tunnel(app, conn_id, &rhost, rport, buf_size) {
+                Ok(stdin_id) => {
+                    let mut s = socket;
+                    if app
+                        .poll
+                        .registry()
+                        .register(&mut s, token, Interest::READABLE)
+                        .is_ok()
+                    {
+                        conn_data = Some((s, stdin_id));
+                    } else {
+                        app.tokens.remove(&token.0);
+                    }
+                }
+                Err(e) => {
+                    app.logger
+                        .error(&format!("portfwd tunnel setup failed: {e}"));
+                    app.tokens.remove(&token.0);
+                }
+            }
+        });
+        if let Some((socket, stdin_id)) = conn_data {
+            self.portfwd_conns.insert(
+                conn_id,
+                PortFwdConn {
+                    socket,
+                    fwd_id: fwd.id,
+                    session_id,
+                    stdin_id,
+                    outbuf: Vec::new(),
+                    write_interest: false,
+                    remote_closed: false,
+                },
+            );
+        }
+    }
+
+    /// Write target-side data to a local client connection.
+    pub fn portfwd_conn_data(&mut self, conn_id: u64, payload: &[u8]) {
+        let Some(conn) = self.portfwd_conns.get_mut(&conn_id) else {
+            return;
+        };
+        if conn.outbuf.is_empty() {
+            match conn.socket.write(payload) {
+                Ok(n) if n == payload.len() => return,
+                Ok(n) => conn.outbuf.extend_from_slice(&payload[n..]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    conn.outbuf.extend_from_slice(payload);
+                }
+                Err(_) => {
+                    self.close_portfwd_conn(conn_id);
+                    return;
+                }
+            }
+        } else {
+            conn.outbuf.extend_from_slice(payload);
+        }
+        self.register_portfwd_write(conn_id, true);
+    }
+
+    /// Close a local client connection and notify the session stream.
+    pub fn close_portfwd_conn(&mut self, conn_id: u64) {
+        if let Some(mut conn) = self.portfwd_conns.remove(&conn_id) {
+            let _ = self.poll.registry().deregister(&mut conn.socket);
+            self.tokens
+                .retain(|_, k| !matches!(k, TokenKind::PortFwdConn(id) if *id == conn_id));
+            drop(conn);
+        }
+    }
+
+    /// Handle readability/writability of a local client connection.
+    fn portfwd_event(&mut self, conn_id: u64, readable: bool, writable: bool) {
+        let fwd_info = self
+            .portfwd_conns
+            .get(&conn_id)
+            .map(|c| (c.fwd_id, c.session_id, c.stdin_id));
+        let Some((fwd_id, session_id, stdin_id)) = fwd_info else {
+            return;
+        };
+        if readable {
+            use std::io::Read as _;
+            let mut buf = vec![0u8; self.options.network_buffer_size];
+            match self.portfwd_conns.get_mut(&conn_id) {
+                Some(conn) => match conn.socket.read(&mut buf) {
+                    Ok(0) => {
+                        // Client closed: EOF (empty stream frame) to the target.
+                        self.close_portfwd_conn(conn_id);
+                        self.with_session(session_id, |_, session| {
+                            if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &[]) {
+                                session.send_bytes(&frame);
+                            }
+                        });
+                        return;
+                    }
+                    Ok(n) => {
+                        let data = buf[..n].to_vec();
+                        self.with_session(session_id, |_, session| {
+                            if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &data)
+                            {
+                                session.send_bytes(&frame);
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        self.close_portfwd_conn(conn_id);
+                        return;
+                    }
+                },
+                None => return,
+            }
+        }
+        if writable {
+            use std::io::Write as _;
+            let mut finished = false;
+            let mut closed = false;
+            if let Some(conn) = self.portfwd_conns.get_mut(&conn_id) {
+                match conn.socket.write(&conn.outbuf) {
+                    Ok(n) => {
+                        conn.outbuf.drain(..n);
+                        finished = conn.outbuf.is_empty();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => closed = true,
+                }
+            }
+            self.register_portfwd_write(conn_id, !finished);
+            if closed {
+                self.close_portfwd_conn(conn_id);
+            }
+        }
+        let _ = fwd_id;
+    }
+
+    /// Toggle WRITABLE interest for a local client connection.
+    fn register_portfwd_write(&mut self, conn_id: u64, enable: bool) {
+        let Some(conn) = self.portfwd_conns.get_mut(&conn_id) else {
+            return;
+        };
+        if conn.write_interest == enable {
+            return;
+        }
+        let token = Token(conn_id as usize);
+        let interest = if enable {
+            Interest::READABLE | Interest::WRITABLE
+        } else {
+            Interest::READABLE
+        };
+        if self
+            .poll
+            .registry()
+            .reregister(&mut conn.socket, token, interest)
+            .is_ok()
+        {
+            conn.write_interest = enable;
+        }
     }
 
     /// Prompt the user on the terminal and read one line (blocking).
@@ -1364,12 +1972,15 @@ impl App {
                     unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
                     nix::poll::PollFlags::POLLIN,
                 )];
-                match nix::poll::poll(&mut pfd, -1) {
+                match nix::poll::poll(&mut pfd, nix::poll::PollTimeout::NONE) {
                     Ok(_) => {}
                     Err(_) => return None,
                 }
                 let mut byte = [0u8; 1];
-                match nix::unistd::read(fd, &mut byte) {
+                match nix::unistd::read(
+                    unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
+                    &mut byte,
+                ) {
                     Ok(0) => return None,
                     Ok(_) => {}
                     Err(_) => return None,
@@ -1576,7 +2187,7 @@ fn prepare_archive_member(
 }
 
 /// Keep only normal relative path components (no traversal, no absolute paths).
-fn sanitize_relative(path: &str) -> String {
+pub(crate) fn sanitize_relative(path: &str) -> String {
     let mut parts = Vec::new();
     for part in path.split('/') {
         if part.is_empty() || part == "." || part == ".." {

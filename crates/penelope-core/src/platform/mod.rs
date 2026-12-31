@@ -120,7 +120,7 @@ mod terminal_state {
         ORIGINAL
             .get()
             .and_then(|m| m.lock().ok())
-            .and_then(|guard| guard.clone())
+            .and_then(|guard| *guard)
     }
 }
 

@@ -184,6 +184,7 @@ pub struct App {
     /// Scripted input queue for tests/non-interactive runs.
     pub scripted_input: VecDeque<u8>,
     /// Trailing incomplete UTF-8 bytes held between stdin reads.
+    #[cfg(unix)]
     input_hold: Vec<u8>,
     /// Signal flags (Unix registers handlers).
     signals: SignalState,
@@ -281,6 +282,7 @@ impl App {
             interactive,
             next_conn_id: 1,
             scripted_input: VecDeque::new(),
+            #[cfg(unix)]
             input_hold: Vec::new(),
             last_signal_sample: None,
             signals,
@@ -770,6 +772,7 @@ impl App {
     }
 
     /// Length of the leading complete UTF-8 portion of `bytes`.
+    #[cfg(unix)]
     fn utf8_complete_len(bytes: &[u8]) -> usize {
         let len = bytes.len();
         let mut back = 1usize;

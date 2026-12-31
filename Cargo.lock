@@ -489,7 +489,6 @@ version = "0.1.0"
 dependencies = [
  "nix",
  "penelope-core",
- "tempfile",
 ]
 
 [[package]]

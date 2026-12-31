@@ -99,7 +99,7 @@ Remove-Item -LiteralPath $archivePath -Force
 pub fn upload_bat(zip_url: &str, zip_dest: &str, destination: &str) -> String {
     let dst = destination.replace('"', "");
     format!(
-        r#"(certutil -urlcache -split -f "{zip_url}" "{zip_dest}" >NUL 2>&1 || curl -s -o "{zip_dest}" "{zip_url}" 2>NUL || powershell -nop -c "(New-Object Net.WebClient).DownloadFile(\"{zip_url}\",\"{zip_dest}\")") && echo DOWNLOAD OK
+        r#"(certutil -urlcache -split -f "{zip_url}" "{zip_dest}" >NUL 2>&1 || curl -s -o "{zip_dest}" "{zip_url}" 2>NUL || powershell -nop -c "(New-Object Net.WebClient).DownloadFile('{zip_url}','{zip_dest}')") && echo DOWNLOAD OK
 (if exist "{zip_dest}" (tar.exe -xf "{zip_dest}" -C "{dst}" 2>NUL && del /q "{zip_dest}"))
 (if exist "{zip_dest}" (powershell -nop -w hidden -c "Expand-Archive -LiteralPath '{zip_dest}' -DestinationPath '{dst}' -Force" && del /q "{zip_dest}"))
 (if not exist "{zip_dest}" echo UNZIP OK)
@@ -113,7 +113,7 @@ pub fn fetch_and_run(url: &str, remote_file: &str, run: &str) -> String {
     format!(
         "(certutil -urlcache -split -f \"{url}\" \"{dest}\" >NUL 2>&1 \
          || curl -s -o \"{dest}\" \"{url}\" 2>NUL \
-         || powershell -nop -c \"(New-Object Net.WebClient).DownloadFile(\\\"{url}\\\",\\\"{dest}\\\")\")\
+         || powershell -nop -c \"(New-Object Net.WebClient).DownloadFile('{url}','{dest}')\")\
          &{run}"
     )
 }

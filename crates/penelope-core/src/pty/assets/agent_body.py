@@ -130,7 +130,7 @@ try:
 					_plain = bytearray()
 					while len(_encbuf) >= 4:
 						_total = struct.unpack('!I', bytes(_encbuf[:4]))[0]
-						if _total < 32 or _total > 4194304:
+						if _total < 28 or _total > 4194304:
 							_encbuf.pop(0)
 							continue
 						if len(_encbuf) < 4 + _total:
@@ -150,7 +150,12 @@ try:
 							wlist.append(master_fd)
 
 					elif _type == Messenger.RESIZE:
-						fcntl.ioctl(master_fd, termios.TIOCSWINSZ, _value)
+						# Host sends rows,cols as !HH (4 bytes); the ioctl
+						# wants a native winsize of 4 unsigned shorts.
+						if len(_value) >= 4:
+							_r, _c = struct.unpack('!HH', _value[:4])
+							fcntl.ioctl(master_fd, termios.TIOCSWINSZ,
+								struct.pack('HHHH', _r, _c, 0, 0))
 
 					elif _type == Messenger.EXEC:
 						sb = str(Messenger.STREAM_BYTES)
@@ -215,7 +220,7 @@ try:
 				readable.write(data)
 				if not data:
 					rlist.remove(readable)
-					del streams[readable.id]
+					streams.pop(readable.id, None)
 
 		else:
 			for writable in wfds:

@@ -111,13 +111,19 @@ impl fmt::Display for Value {
 }
 
 struct Parser<'a> {
+    /// Nesting depth guard (stack overflow on deeply nested literals).
+    depth: usize,
     src: &'a str,
     pos: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Parser { src, pos: 0 }
+        Parser {
+            src,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -192,7 +198,9 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let mut seen_dot = false;
         let mut seen_exp = false;
-        for c in self.rest().chars() {
+        // peek()/advance so pos changes are visible to the next iteration
+        // (iterating rest() once breaks on signed exponents like 1e-3).
+        while let Some(c) = self.peek() {
             if c.is_ascii_digit() || (self.pos == start && (c == '-' || c == '+')) {
                 self.pos += c.len_utf8();
             } else if c == '.' && !seen_dot && !seen_exp {
@@ -337,6 +345,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sequence(&mut self, close: char, is_tuple: bool) -> Result<Value> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return Err(Error::Args("literal nesting too deep (max 64)".to_string()));
+        }
         self.pos += 1;
         let mut items = Vec::new();
         loop {
@@ -357,6 +369,7 @@ impl<'a> Parser<'a> {
             }
             return Err(Error::Args("malformed sequence literal".to_string()));
         }
+        self.depth -= 1;
         if is_tuple {
             Ok(Value::Tuple(items))
         } else {
@@ -365,6 +378,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_dict(&mut self) -> Result<Value> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return Err(Error::Args("literal nesting too deep (max 64)".to_string()));
+        }
         self.pos += 1;
         let mut items = Vec::new();
         loop {
@@ -391,6 +408,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(Error::Args("malformed dict literal".to_string())),
             }
         }
+        self.depth -= 1;
         Ok(Value::Dict(items))
     }
 }

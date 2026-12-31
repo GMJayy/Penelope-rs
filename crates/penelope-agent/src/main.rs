@@ -173,6 +173,18 @@ struct ExecProc {
     stderr_fd: RawFd,
 }
 
+impl Drop for ExecProc {
+    fn drop(&mut self) {
+        for fd in [self.stdin_fd, self.stdout_fd, self.stderr_fd] {
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+}
+
 impl ExecProc {
     /// Fork `sh -c cmd` with pipes wired to the three stream fds.
     fn spawn(cmd: &[u8], stdin_id: &[u8], stdout_id: &[u8], stderr_id: &[u8]) -> Option<Self> {
@@ -180,7 +192,14 @@ impl ExecProc {
         let (out_r, out_w) = pipe_pair()?;
         let (err_r, err_w) = pipe_pair()?;
         match unsafe { libc::fork() } {
-            -1 => None,
+            -1 => {
+                for fd in [in_r, in_w, out_r, out_w, err_r, err_w] {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+                None
+            }
             0 => unsafe {
                 libc::dup2(in_r, 0);
                 libc::dup2(out_w, 1);
@@ -240,10 +259,19 @@ impl CStringArg {
 
 fn pipe_pair() -> Option<(RawFd, RawFd)> {
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    // O_CLOEXEC: exec'd children must not inherit our pipe fds.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return None;
     }
     Some((fds[0], fds[1]))
+}
+
+/// EAGAIN/EWOULDBLOCK/EINTR are retryable; anything else is fatal.
+fn errno_is_recoverable() -> bool {
+    matches!(
+        std::io::Error::last_os_error().kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
 }
 
 fn set_nonblock(fd: RawFd) {
@@ -628,6 +656,7 @@ fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Resu
                         let data = buf[..n as usize].to_vec();
                         out.extend_from_slice(&wire(&cipher, Messenger::encode(TYPE_SHELL, &data)));
                     }
+                    -1 if errno_is_recoverable() => continue,
                     _ => return Err("pty closed".to_string()),
                 }
             } else {
@@ -655,7 +684,10 @@ fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Resu
                         }
                     }
                 } else {
-                    // EOF on this pipe: mark closed by removing fd.
+                    // EOF on this pipe: close the fd and mark it -1.
+                    unsafe {
+                        libc::close(pfd.fd);
+                    }
                     for p in procs.iter_mut() {
                         if p.stdout_fd == pfd.fd {
                             p.stdout_fd = -1;

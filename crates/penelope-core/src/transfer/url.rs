@@ -71,6 +71,23 @@ fn filename_from_url(url: &str) -> String {
     sanitize_filename(&decoded, "download")
 }
 
+/// Build a ureq agent with the user agent, timeout and an explicit proxy
+/// from `options.proxy` — never mutating the process environment (set_var
+/// on a multithreaded process is UB in Rust 2024).
+fn build_agent(options: &Options, timeout: Duration) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new()
+        .user_agent(&options.useragent)
+        .timeout(timeout);
+    if options.proxy.is_empty() {
+        builder.build()
+    } else {
+        match ureq::Proxy::new(&options.proxy) {
+            Ok(proxy) => builder.proxy(proxy).build(),
+            Err(_) => builder.build(),
+        }
+    }
+}
+
 /// Download a HTTP(S) or FTP URL into memory on the calling thread.
 ///
 /// Callers must run this off the event loop (worker pool).
@@ -84,10 +101,7 @@ pub fn fetch_url(url: &str, options: &Options) -> Result<Downloaded> {
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return Err(Error::Http(format!("unsupported URL scheme: {url}")));
     }
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(&options.useragent)
-        .timeout(Duration::from_secs(options.timeout_short.max(1)))
-        .build();
+    let agent = build_agent(options, Duration::from_secs(options.timeout_short.max(1)));
     let response = agent
         .get(&processed)
         .call()
@@ -244,10 +258,7 @@ fn ftp_download(url: &str) -> Result<(String, Vec<u8>)> {
 /// Check a URL health with a HEAD request (used by `--check-urls`).
 pub fn probe_url(url: &str, options: &Options) -> std::result::Result<u16, String> {
     let processed = preprocess_url(url);
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(&options.useragent)
-        .timeout(Duration::from_secs(8))
-        .build();
+    let agent = build_agent(options, Duration::from_secs(8));
     match agent.head(&processed).call() {
         Ok(resp) => Ok(resp.status()),
         Err(ureq::Error::Status(code, _)) => Ok(code),

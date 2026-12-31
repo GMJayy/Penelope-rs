@@ -137,15 +137,45 @@ pub struct JumpEndpoint {
 pub fn parse_jump(entries: &[String]) -> Vec<JumpEndpoint> {
     entries
         .iter()
-        .map(|entry| match entry.rsplit_once(':') {
-            Some((host, port)) if port.parse::<u16>().is_ok() => JumpEndpoint {
-                host: host.to_string(),
-                port: port.parse::<u16>().ok(),
-            },
-            _ => JumpEndpoint {
-                host: entry.clone(),
-                port: None,
-            },
+        .map(|entry| {
+            // Bracketed IPv6 [host]:port first; bare "::1" must stay a host.
+            if let Some(close) = entry.rfind(']') {
+                if entry.starts_with('[') && close < entry.len() - 1 {
+                    let host = &entry[1..close];
+                    let rest = &entry[close + 1..];
+                    if let Some(port) = rest.strip_prefix(':') {
+                        if let Ok(p) = port.parse::<u16>() {
+                            return JumpEndpoint {
+                                host: host.to_string(),
+                                port: Some(p),
+                            };
+                        }
+                    }
+                    return JumpEndpoint {
+                        host: host.to_string(),
+                        port: None,
+                    };
+                }
+            }
+            // Bare literals with more than one colon are IPv6 hosts.
+            if entry.matches(':').count() > 1 {
+                return JumpEndpoint {
+                    host: entry.clone(),
+                    port: None,
+                };
+            }
+            match entry.rsplit_once(':') {
+                Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
+                    JumpEndpoint {
+                        host: host.to_string(),
+                        port: port.parse::<u16>().ok(),
+                    }
+                }
+                _ => JumpEndpoint {
+                    host: entry.clone(),
+                    port: None,
+                },
+            }
         })
         .collect()
 }

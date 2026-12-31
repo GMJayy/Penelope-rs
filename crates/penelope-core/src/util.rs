@@ -216,8 +216,22 @@ pub fn random_token(bytes: usize) -> Result<String> {
 }
 
 /// Current local date/time components from the OS clock.
+/// Cached local UTC offset. `now_local()` is indeterminate on multithreaded
+/// Linux processes, so capture it once before the worker pool spawns.
+static LOCAL_OFFSET: std::sync::OnceLock<Option<time::UtcOffset>> = std::sync::OnceLock::new();
+
+fn local_offset() -> time::UtcOffset {
+    LOCAL_OFFSET
+        .get_or_init(|| time::UtcOffset::current_local_offset().ok())
+        .unwrap_or(time::UtcOffset::UTC)
+}
+
 fn local_now_parts() -> (i32, u8, u8, u8, u8, u8, u32) {
-    match time::OffsetDateTime::now_local() {
+    match time::OffsetDateTime::now_local().or_else(|_| {
+        Ok::<_, time::error::IndeterminateOffset>(
+            time::OffsetDateTime::now_utc().to_offset(local_offset()),
+        )
+    }) {
         Ok(t) => (
             t.year(),
             u8::from(t.month()),

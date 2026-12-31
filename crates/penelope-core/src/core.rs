@@ -833,33 +833,22 @@ impl App {
     /// Length of the leading complete UTF-8 portion of `bytes`.
     #[cfg(unix)]
     fn utf8_complete_len(bytes: &[u8]) -> usize {
-        let len = bytes.len();
-        let mut back = 1usize;
-        while back <= 4 && back < len {
-            let b = bytes[len - back];
-            if b & 0x80 == 0 {
-                return len;
+        // Trust std: valid_up_to gives the exact complete boundary.
+        match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    // Hold back at most one partial character; if the valid
+                    // region ends inside a new sequence, stop there.
+                    valid
+                } else if bytes.len() < 4 {
+                    0
+                } else {
+                    bytes.len()
+                }
             }
-            if b & 0xE0 == 0xC0 && back >= 2 {
-                return len;
-            }
-            if b & 0xF0 == 0xE0 && back >= 3 {
-                return len;
-            }
-            if b & 0xF8 == 0xF0 && back >= 4 {
-                return len;
-            }
-            if b & 0xC0 == 0x80 {
-                back += 1;
-                continue;
-            }
-            break;
         }
-        if back > 4 {
-            // Invalid leading byte far back; drop nothing.
-            return len;
-        }
-        len - (back - 1).min(len)
     }
 
     /// Detach the terminal from the currently attached session.

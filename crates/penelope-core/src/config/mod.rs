@@ -208,7 +208,19 @@ fn create_ephemeral_root() -> std::io::Result<PathBuf> {
         crate::util::rand_alpha(10).map_err(|e| std::io::Error::other(e.to_string()))?
     );
     let dir = base.join(name);
-    std::fs::create_dir_all(&dir)?;
+    // Owner-only: logs/history/token material live here.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir)?;
+    }
     Ok(dir)
 }
 
@@ -426,15 +438,9 @@ impl Options {
     }
 
     /// Apply proxy to process environment (matching Python).
-    pub fn apply_proxy(&self) {
-        if self.proxy.is_empty() {
-            std::env::remove_var("http_proxy");
-            std::env::remove_var("https_proxy");
-        } else {
-            std::env::set_var("http_proxy", &self.proxy);
-            std::env::set_var("https_proxy", &self.proxy);
-        }
-    }
+    /// No-op since 2.17: proxy is applied per-request explicitly (env
+    /// mutation is UB on multithreaded processes).
+    pub fn apply_proxy(&self) {}
 
     /// Remove the ephemeral root created for --no-disk.
     pub fn cleanup_ephemeral(&self) {

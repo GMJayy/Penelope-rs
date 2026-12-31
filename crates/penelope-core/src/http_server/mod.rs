@@ -898,7 +898,9 @@ fn split_multipart(body: &[u8], boundary: &str) -> Vec<Vec<u8>> {
         if body[index..].starts_with(marker_bytes) {
             if !current.is_empty() {
                 let mut cleaned = current.clone();
-                while cleaned.ends_with(b"\r\n") {
+                // Strip exactly ONE trailing CRLF: the part terminator.
+                // Stripping all of them corrupts files ending in CRLF.
+                if cleaned.ends_with(b"\r\n") {
                     cleaned.truncate(cleaned.len() - 2);
                 }
                 parts.push(cleaned);

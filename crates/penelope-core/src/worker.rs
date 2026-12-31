@@ -19,7 +19,8 @@ struct JobMessage {
 
 /// Fixed-size worker pool with a bounded job queue.
 pub struct WorkerPool {
-    job_tx: SyncSender<JobFn>,
+    /// None once dropped: closing the queue releases the workers.
+    job_tx: Option<SyncSender<JobFn>>,
     result_rx: Receiver<JobMessage>,
     workers: Vec<thread::JoinHandle<()>>,
 }
@@ -48,7 +49,14 @@ impl WorkerPool {
                     let Ok(job) = job else {
                         break;
                     };
-                    let callback = job();
+                    // A panicking job must not kill the worker thread
+                    // (4 panics used to take down the whole pool).
+                    let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        .unwrap_or_else(|_| {
+                            Box::new(|app: &mut crate::core::App| {
+                                app.logger.error("worker job panicked; skipped");
+                            }) as LoopCallback
+                        });
                     if tx.send(JobMessage { callback }).is_ok() {
                         let _ = waker.wake();
                     }
@@ -58,7 +66,7 @@ impl WorkerPool {
             }
         }
         WorkerPool {
-            job_tx,
+            job_tx: Some(job_tx),
             result_rx,
             workers: handles,
         }
@@ -71,7 +79,10 @@ impl WorkerPool {
     where
         F: FnOnce() -> LoopCallback + Send + 'static,
     {
-        self.job_tx.try_send(Box::new(job)).is_ok()
+        match &self.job_tx {
+            Some(tx) => tx.try_send(Box::new(job)).is_ok(),
+            None => false,
+        }
     }
 
     /// Drain completed callbacks (non-blocking).
@@ -86,5 +97,14 @@ impl WorkerPool {
     /// Number of worker threads.
     pub fn worker_count(&self) -> usize {
         self.workers.len()
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        // Closing the job queue lets workers exit. Do NOT join: a worker
+        // blocked on the result channel would hang App::drop; the threads
+        // are detached and die with the process.
+        self.job_tx = None;
     }
 }

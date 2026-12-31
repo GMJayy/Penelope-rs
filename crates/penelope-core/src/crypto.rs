@@ -114,11 +114,11 @@ impl Cipher {
         }
     }
 
-    /// AEAD seal: ciphertext with the 16-byte Poly1305 tag appended.
-    fn aead_seal(&self, nonce: &[u8; AEAD_NONCE_SIZE], frame: &[u8]) -> Vec<u8> {
+    /// AEAD seal: ciphertext with the 16-byte Poly1305 tag appended. Never
+    /// returns plaintext on failure (fail-closed).
+    fn aead_seal(&self, nonce: &[u8; AEAD_NONCE_SIZE], frame: &[u8]) -> Option<Vec<u8>> {
         let aead = ChaCha20Poly1305::new((&self.enc_key).into());
-        aead.encrypt(nonce.into(), frame)
-            .unwrap_or_else(|_| frame.to_vec())
+        aead.encrypt(nonce.into(), frame).ok()
     }
 
     /// AEAD open: verify the Poly1305 tag and return the plaintext.
@@ -136,7 +136,9 @@ impl Cipher {
                 if crate::util::fill_random(&mut nonce).is_err() {
                     return Vec::new();
                 }
-                let ct = self.aead_seal(&nonce, frame);
+                let Some(ct) = self.aead_seal(&nonce, frame) else {
+                    return Vec::new();
+                };
                 let total = (AEAD_NONCE_SIZE + ct.len()) as u32;
                 let mut out = Vec::with_capacity(4 + total as usize);
                 out.extend_from_slice(&total.to_be_bytes());

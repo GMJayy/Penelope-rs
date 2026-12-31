@@ -22,6 +22,9 @@ pub const MAX_CAPTURE: usize = 32 * 1024 * 1024;
 /// Chunk size for flow-controlled upload streaming (1 MiB).
 pub const UPLOAD_STREAM_CHUNK: usize = 1024 * 1024;
 
+/// Plaintext banner sent by the native staged agent before any framing.
+pub const NATIVE_BANNER: &[u8] = b"PENAGENT1";
+
 /// Capture bound for download payloads (256 MiB of base64 text).
 pub const DOWNLOAD_CAPTURE: usize = 256 * 1024 * 1024;
 /// Maximum bytes queued on a session socket before treating it as stuck (32 MiB).
@@ -418,6 +421,10 @@ pub struct Session {
     /// Set by finish_boot; `App::put_session` fires `on_session_ready` after
     /// the session is back in the map (it is taken while booting).
     pub pending_ready: bool,
+    /// The peer is the native staged agent (banner handshake in progress/done).
+    pub native_agent: bool,
+    /// Partial native banner bytes held until the full banner arrives.
+    native_prefix: Vec<u8>,
     /// Standalone Python binary deployed on the target (if any).
     pub standalone_python: Option<String>,
     /// Detected target libc flavor (Linux): "glibc" or "musl".
@@ -512,6 +519,8 @@ impl Session {
             python_bin: None,
             is_new: true,
             pending_ready: false,
+            native_agent: false,
+            native_prefix: Vec::new(),
             upgrade_attempted: false,
             standalone_python: None,
             libc: None,
@@ -736,6 +745,40 @@ impl Session {
         }
     }
 
+    /// Adopt a native staged agent: it sends the plaintext banner, then TLV
+    /// frames (encrypted when deployed with a passphrase). Boot probes are
+    /// skipped entirely.
+    fn adopt_native_agent(&mut self, app: &mut App, rest: &[u8]) {
+        self.native_agent = true;
+        self.native_prefix.clear();
+        self.pending = None;
+        self.boot_steps.clear();
+        self.agent = true;
+        self.cipher = self.pending_cipher.take();
+        self.session_type = SessionType::Pty;
+        self.interactive = true;
+        self.echoing = true;
+        self.pty_ready = true;
+        self.python_bin = None;
+        self.prompt = Vec::new();
+        self.messenger.reset();
+        let data: Vec<u8> = match self.cipher.clone() {
+            Some(keys) => self.frame_decoder.feed(&keys, rest).concat(),
+            None => rest.to_vec(),
+        };
+        if let Ok(frames) = self.messenger.feed(&data) {
+            for frame in frames {
+                if frame.kind == messenger::SHELL && !frame.data.is_empty() {
+                    self.prompt = frame.data;
+                }
+            }
+        }
+        if self.prompt.is_empty() {
+            self.prompt = b"agent".to_vec();
+        }
+        self.finish_boot(app, true);
+    }
+
     fn process_incoming(&mut self, app: &mut App, data: &[u8]) {
         if self.agent {
             // Decrypt framed records first when the cipher is active.
@@ -758,6 +801,35 @@ impl Session {
                 }
             }
             return;
+        }
+        if self.pending.is_some() && !self.native_agent {
+            // Native staged agent detection on the first plaintext bytes.
+            let is_empty = self
+                .pending
+                .as_ref()
+                .map(|p| p.buffer.is_empty())
+                .unwrap_or(false);
+            if is_empty && self.native_prefix.is_empty() {
+                if data.starts_with(NATIVE_BANNER) {
+                    return self.adopt_native_agent(app, &data[NATIVE_BANNER.len()..]);
+                }
+                if data.len() < NATIVE_BANNER.len() && NATIVE_BANNER.starts_with(data) {
+                    self.native_prefix = data.to_vec();
+                    return;
+                }
+            } else if !self.native_prefix.is_empty() {
+                let mut combined = std::mem::take(&mut self.native_prefix);
+                combined.extend_from_slice(data);
+                if combined.starts_with(NATIVE_BANNER) {
+                    return self.adopt_native_agent(app, &combined[NATIVE_BANNER.len()..]);
+                }
+                // Not a native agent after all; treat as a normal shell.
+                if let Some(pending) = self.pending.as_mut() {
+                    pending.buffer.extend_from_slice(&combined);
+                }
+                self.check_pending(app);
+                return;
+            }
         }
         if self.pending.is_some() {
             // With -K the agent encrypts from its very first frame; decrypt
@@ -2965,7 +3037,11 @@ impl Session {
 
     /// Serve a local helper file through the HTTP file server and return
     /// its URL plus the server id.
-    fn serve_helper(&mut self, app: &mut App, path: &std::path::Path) -> Option<(String, u32)> {
+    pub(crate) fn serve_helper(
+        &mut self,
+        app: &mut App,
+        path: &std::path::Path,
+    ) -> Option<(String, u32)> {
         let prefix = util::rand_alpha(8).ok()?;
         let id = app
             .start_file_server(

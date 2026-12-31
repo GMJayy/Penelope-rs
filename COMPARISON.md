@@ -80,11 +80,11 @@ Status markers: `[=]` parity reached, `[~]` partial, `[ ]` gap.
 
 ## 7. Roadmap (priority order, meterpreter-informed)
 
-- **R1 — Native staged agent (Rust cross-compiled)**: a `--stage` payload that
-  drops a small native binary (via the Python agent or HTTP server), which
-  then speaks the same TLV/AEAD protocol. Unlocks process list/kill,
-  structured FS, screenshots (X11/Win32), and later migration. This is the
-  single biggest leap toward Meterpreter parity.
+- **R1 — Native staged agent (Rust)**: implemented as `crates/penelope-agent`
+  (Unix): `deploy-agent` stages the binary via the HTTP file server and the
+  listener adopts it through the `PENAGENT1` handshake; same TLV/AEAD
+  protocol as the Python agent. Structured FS/process APIs over the native
+  channel are the follow-up (R4).
 - **R2 — Channel generalization**: promote TLV streams to generic numbered
   channels (interactive processes, sockets, files) like Meterpreter's channel
   system; `portfwd` and future SOCKS/remote-portfwd reuse them.

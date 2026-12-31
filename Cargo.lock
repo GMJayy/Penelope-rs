@@ -565,6 +565,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "penelope-agent"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "getrandom 0.2.17",
+ "libc",
+ "pbkdf2",
+ "penelope-core",
+ "sha2",
+]
+
+[[package]]
 name = "penelope-cli"
 version = "0.1.0"
 dependencies = [

@@ -282,6 +282,15 @@ pub fn builtin_registry() -> CommandRegistry {
         Some(comp::complete_listeners),
     ));
     registry.register(base(
+        "deploy-agent",
+        "",
+        "Session Operations",
+        "Stage and run the native agent on the target host",
+        "deploy-agent [path-to-agent-binary]",
+        session_ops::cmd_deploy_agent,
+        None,
+    ));
+    registry.register(base(
         "payloads",
         "",
         "Shell Management",

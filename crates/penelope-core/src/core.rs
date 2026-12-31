@@ -194,6 +194,8 @@ pub struct App {
     signals: SignalState,
     /// Last TCP signal sampling time.
     last_signal_sample: Option<Instant>,
+    /// File servers scheduled to stop after their fetch window.
+    deferred_server_stops: Vec<(Instant, u32)>,
 }
 
 impl App {
@@ -279,6 +281,7 @@ impl App {
             input_hold: Vec::new(),
             readline_editor: None,
             last_signal_sample: None,
+            deferred_server_stops: Vec::new(),
             signals,
         };
         if app.interactive {
@@ -948,6 +951,12 @@ impl App {
         }
     }
 
+    /// Stop a file server after a delay (e.g. an agent fetch window).
+    pub fn stop_file_server_after(&mut self, id: u32, secs: u64) {
+        self.deferred_server_stops
+            .push((Instant::now() + Duration::from_secs(secs), id));
+    }
+
     /// Sample per-session TCP signal metrics every two seconds
     /// (mirrors Python `sample_signals`).
     fn sample_signals(&mut self) {
@@ -1329,6 +1338,22 @@ impl App {
         }
         self.sample_signals();
         self.flush_stale_escape();
+        self.run_deferred_stops();
+    }
+
+    /// Stop file servers whose fetch window elapsed.
+    fn run_deferred_stops(&mut self) {
+        let now = Instant::now();
+        let due: Vec<u32> = self
+            .deferred_server_stops
+            .iter()
+            .filter(|(t, _)| *t <= now)
+            .map(|(_, id)| *id)
+            .collect();
+        for id in due {
+            self.deferred_server_stops.retain(|(_, sid)| *sid != id);
+            self.stop_file_server(id);
+        }
     }
 
     /// Non-blocking stdin readability check via poll(2) (no O_NONBLOCK, so

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/penelope-core", "crates/penelope-cli"]
+members = ["crates/penelope-core", "crates/penelope-cli", "crates/penelope-agent"]
 
 [workspace.package]
 version = "0.1.0"

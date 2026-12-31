@@ -18,6 +18,23 @@ This Rust port is a derivative work and is licensed under the same terms.
 This port mirrors the behavior of version 0.21.13, the version of the Python
 project used as the functional baseline.
 
+## Native staged agent
+
+```bash
+cargo build --release -p penelope-agent   # build the native agent binary
+# in the handler, select a session then:
+deploy-agent [path-to-binary]
+```
+
+`deploy-agent` serves the native agent through the built-in HTTP file server,
+fetches and runs it on the target (curl/wget fallback), and the listener
+adopts the callback automatically via the `PENAGENT1` handshake. The native
+agent speaks the same TLV/AEAD protocol as the Python agent (PTY with resize,
+exec with stream multiplexing); with `-K` its channel is encrypted with
+ChaCha20-Poly1305 exactly like the embedded agent. Unix targets only for now;
+the binary must match the target architecture.
+
+## Encrypted agent channel
 ## Encrypted agent channel
 
 ```bash

@@ -422,3 +422,61 @@ fn bind_shell_connect_boots() {
     app.shutdown();
     app.options.cleanup_ephemeral();
 }
+
+/// A native staged agent (banner + TLV) is adopted without boot probes.
+#[test]
+fn native_agent_adopts_without_probes() {
+    let mut app = App::new(test_options()).expect("app");
+    let port = free_port();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind");
+    let t = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PENAGENT1");
+        out.extend_from_slice(
+            &penelope_core::pty::messenger::shell_frame(b"agent$ ").expect("frame"),
+        );
+        let _ = stream.write_all(&out);
+        let _ = stream.flush();
+        // Ignore whatever the host sends (e.g. in-flight boot probes).
+        let mut buf = [0u8; 512];
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = stream.read(&mut buf);
+        let _ = stream;
+    });
+    let _ = app
+        .connect_bind_shell("127.0.0.1", Some(port))
+        .expect("connect");
+    step_until(
+        &mut app,
+        |app| {
+            app.sessions.values().any(|s| {
+                s.ready() && s.agent && s.session_type == penelope_core::session::SessionType::Pty
+            })
+        },
+        Duration::from_secs(8),
+    );
+    let session = app
+        .sessions
+        .values()
+        .find(|s| s.agent && s.ready())
+        .expect("adopted session");
+    assert_eq!(
+        session.prompt, b"agent$ ",
+        "prompt must come from the agent's SHELL frame"
+    );
+    assert!(
+        session.prompt == b"agent$ ",
+        "native agent session must carry the agent prompt"
+    );
+    let id = session.id;
+    app.kill_session_by_id(id);
+    step_until(
+        &mut app,
+        |app| app.sessions.is_empty(),
+        Duration::from_secs(5),
+    );
+    drop(t);
+}

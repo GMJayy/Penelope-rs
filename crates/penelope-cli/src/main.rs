@@ -211,10 +211,12 @@ fn run_listener_mode(app: &mut App) -> u8 {
         }
     }
     // 2.1: hostname listeners resolve async on the worker pool — wait for
-    // them instead of exiting when the map is still empty.
+    // them instead of exiting when the map is still empty. The event loop
+    // exits itself when every listener dies (App::set_listener_mode).
     if app.listeners.is_empty() && app.pending_listeners() == 0 {
         return 1;
     }
+    app.set_listener_mode();
     report_run(app)
 }
 

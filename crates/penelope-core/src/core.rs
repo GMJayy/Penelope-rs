@@ -105,6 +105,11 @@ pub struct PortFwdConn {
     pub token: Token,
     /// READABLE removed while the session outbuf drains (R3 re-arm).
     pub throttled: bool,
+    /// True when the socket was deregistered (needs register(), not
+    /// reregister() — EPOLL_CTL_MOD on a removed fd fails with ENOENT).
+    pub deregistered: bool,
+    /// True when the stdin EOF frame was already sent by the session.
+    pub eof_sent: bool,
     /// Forwarding id this connection belongs to.
     pub fwd_id: u32,
     /// Session serving this connection.
@@ -207,6 +212,7 @@ pub struct App {
     tls_config: Option<Arc<rustls::ServerConfig>>,
     /// DNS resolutions still pending on the worker pool.
     pending_listeners: usize,
+    listener_mode: bool,
 }
 
 impl App {
@@ -229,6 +235,9 @@ impl App {
         }
         let menu = MenuState::new(&options);
         let interactive = crate::platform::is_stdin_tty();
+        // P6: capture the local timezone BEFORE the worker threads spawn —
+        // getrusage/localtime detection fails on multithreaded Linux.
+        crate::util::init_local_offset();
         let worker = WorkerPool::new(4, Arc::clone(&waker));
         let signals = SignalState {
             winch: Arc::new(AtomicBool::new(false)),
@@ -295,6 +304,7 @@ impl App {
             deferred_server_stops: Vec::new(),
             tls_config: None,
             pending_listeners: 0,
+            listener_mode: false,
             signals,
         };
         // N6: capture the timezone before the worker pool spawns, also for
@@ -1028,6 +1038,11 @@ impl App {
         self.pending_listeners
     }
 
+    /// Set by the CLI listener mode: exit when every listener is gone.
+    pub fn set_listener_mode(&mut self) {
+        self.listener_mode = true;
+    }
+
     /// Lazily generate the self-signed TLS server config.
     fn tls_config(&mut self) -> Option<Arc<rustls::ServerConfig>> {
         if self.tls_config.is_none() {
@@ -1429,6 +1444,13 @@ impl App {
         self.sample_signals();
         self.flush_stale_escape();
         self.run_deferred_stops();
+        // Listener-only mode with zero listeners left: nothing can ever
+        // arrive again - exit instead of hanging forever.
+        if self.listener_mode && self.listeners.is_empty() && self.pending_listeners == 0 {
+            self.logger
+                .warn("No listeners remain; exiting listener mode");
+            self.request_stop();
+        }
     }
 
     /// Stop file servers whose fetch window elapsed.
@@ -1959,6 +1981,8 @@ impl App {
                     socket,
                     token,
                     throttled: false,
+                    deregistered: false,
+                    eof_sent: false,
                     fwd_id: fwd.id,
                     session_id,
                     stdin_id,
@@ -1972,19 +1996,22 @@ impl App {
 
     /// Write target-side data to a local client connection.
     pub fn portfwd_conn_data(&mut self, conn_id: u64, payload: &[u8]) {
+        // N2/P3: a throttled conn may be fully deregistered; re-register
+        // READABLE BEFORE touching the payload so nothing is lost.
+        let was_throttled = self
+            .portfwd_conns
+            .get(&conn_id)
+            .map(|c| c.throttled)
+            .unwrap_or(false);
+        if was_throttled {
+            if let Some(conn) = self.portfwd_conns.get_mut(&conn_id) {
+                conn.throttled = false;
+            }
+            self.register_portfwd_any(conn_id, Interest::READABLE);
+        }
         let Some(conn) = self.portfwd_conns.get_mut(&conn_id) else {
             return;
         };
-        // N2: a throttled conn may be fully deregistered; re-register
-        // READABLE so the event loop keeps driving it.
-        if conn.throttled {
-            conn.throttled = false;
-            let token = conn.token;
-            let _ = self
-                .poll
-                .registry()
-                .reregister(&mut conn.socket, token, Interest::READABLE);
-        }
         if conn.outbuf.is_empty() {
             match conn.socket.write(payload) {
                 Ok(n) if n == payload.len() => return,
@@ -2027,13 +2054,17 @@ impl App {
                 .retain(|_, k| !matches!(k, TokenKind::PortFwdConn(id) if *id == conn_id));
             let session_id = conn.session_id;
             let stdin_id = conn.stdin_id;
+            let eof_sent = conn.eof_sent;
             drop(conn);
             self.with_session(session_id, |_, session| {
                 session
                     .portfwd_streams
                     .retain(|_, (cid, _, _)| *cid != conn_id);
-                if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &[]) {
-                    session.send_tlv_frame(&frame);
+                // P4: send EOF only when the session has not already sent it.
+                if !eof_sent {
+                    if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &[]) {
+                        session.send_tlv_frame(&frame);
+                    }
                 }
             });
         }
@@ -2154,7 +2185,6 @@ impl App {
         if conn.write_interest == enable && !conn.throttled {
             return;
         }
-        let token = conn.token;
         // N2: while throttled, only register WRITABLE when there is pending
         // local data to flush; an empty outbuf would busy-loop.
         let interest = if conn.throttled && conn.outbuf.is_empty() {
@@ -2164,14 +2194,11 @@ impl App {
         } else {
             Interest::READABLE
         };
-        if self
-            .poll
-            .registry()
-            .reregister(&mut conn.socket, token, interest)
-            .is_ok()
-        {
+        let clear_throttle = interest == Interest::READABLE;
+        self.register_portfwd_any(conn_id, interest);
+        if let Some(conn) = self.portfwd_conns.get_mut(&conn_id) {
             conn.write_interest = enable;
-            if interest == Interest::READABLE {
+            if clear_throttle {
                 conn.throttled = false;
             }
         }
@@ -2180,16 +2207,19 @@ impl App {
     /// Target relay sent EOF: honor half-close by keeping the connection
     /// until its outbuf drains (flushing remote data to the client).
     pub fn portfwd_remote_eof(&mut self, conn_id: u64) {
-        // Read-only inspection first; close_portfwd_conn removes the conn
-        // itself (dropping the &mut borrow would be a no-op on a reference).
-        let should_close = match self.portfwd_conns.get_mut(&conn_id) {
+        // The session already sent the stdin EOF frame (N3/P4); mark it so
+        // close_portfwd_conn does not duplicate it.
+        let (eof_sent, remote_closed, should_close) = match self.portfwd_conns.get_mut(&conn_id) {
             Some(conn) => {
+                // The session already sent the stdin EOF frame (N3/P4).
+                conn.eof_sent = true;
                 conn.remote_closed = true;
-                conn.outbuf.is_empty()
+                let close = conn.outbuf.is_empty();
+                (true, true, close)
             }
-            None => false,
+            None => (false, false, false),
         };
-        if should_close {
+        if eof_sent && remote_closed && should_close {
             self.close_portfwd_conn(conn_id);
         }
     }
@@ -2206,14 +2236,36 @@ impl App {
         conn.write_interest = false;
         let token = conn.token;
         if conn.outbuf.is_empty() {
-            // Nothing to flush: deregister entirely. resume_portfwd_throttle
-            // (session drain) or the next portfwd_conn_data re-registers.
+            // Nothing to flush: deregister entirely (P3: mark it so later
+            // re-arms use register(), not reregister()).
             let _ = self.poll.registry().deregister(&mut conn.socket);
+            conn.deregistered = true;
         } else {
             let _ = self
                 .poll
                 .registry()
                 .reregister(&mut conn.socket, token, Interest::WRITABLE);
+        }
+    }
+
+    /// Re-register a possibly-deregistered portfwd socket (P3): EPOLL_CTL_MOD
+    /// against a removed fd fails with ENOENT.
+    fn register_portfwd_any(&mut self, conn_id: u64, interest: Interest) {
+        let Some(conn) = self.portfwd_conns.get_mut(&conn_id) else {
+            return;
+        };
+        let token = conn.token;
+        let result = if conn.deregistered {
+            self.poll
+                .registry()
+                .register(&mut conn.socket, token, interest)
+        } else {
+            self.poll
+                .registry()
+                .reregister(&mut conn.socket, token, interest)
+        };
+        if result.is_ok() {
+            conn.deregistered = false;
         }
     }
 
@@ -2235,13 +2287,13 @@ impl App {
             .map(|(id, _)| *id)
             .collect();
         for conn_id in ids {
-            let (wants_write, token) = match self.portfwd_conns.get_mut(&conn_id) {
+            let wants_write = match self.portfwd_conns.get_mut(&conn_id) {
                 Some(conn) => {
                     // N2: keep write_interest consistent with reality.
                     let wants = !conn.outbuf.is_empty();
                     conn.throttled = false;
                     conn.write_interest = wants;
-                    (wants, conn.token)
+                    wants
                 }
                 None => continue,
             };
@@ -2250,12 +2302,7 @@ impl App {
             } else {
                 Interest::READABLE
             };
-            if let Some(conn) = self.portfwd_conns.get_mut(&conn_id) {
-                let _ = self
-                    .poll
-                    .registry()
-                    .reregister(&mut conn.socket, token, interest);
-            }
+            self.register_portfwd_any(conn_id, interest);
         }
     }
 

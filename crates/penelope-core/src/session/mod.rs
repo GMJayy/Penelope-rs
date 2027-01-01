@@ -889,16 +889,21 @@ impl Session {
                     self.portfwd_streams.get(&stream_num).copied()
                 {
                     if payload.is_empty() {
-                        // N3: this session is currently TAKEN out of the map
-                        // during dispatch, so App-level cleanup cannot find
-                        // it. Remove every entry for the conn and send the
-                        // stdin EOF frame right here, on `self`.
-                        self.portfwd_streams
-                            .retain(|_, (cid, _, _)| *cid != conn_id);
-                        if let Ok(frame) = messenger::stream_frame(stdin_id, &[]) {
-                            self.send_tlv_frame(&frame);
-                        }
-                        if !is_err {
+                        // P4: stderr EOF is normal half-shutdown of the relay
+                        // error side - drop only that entry; stdout continues.
+                        if is_err {
+                            self.portfwd_streams.remove(&stream_num);
+                        } else {
+                            // stdout EOF: the tunnel is done. This session is
+                            // currently TAKEN out of the map during dispatch,
+                            // so cleanup + the stdin EOF frame run here on
+                            // `self` (N3), and close_portfwd_conn (invoked via
+                            // portfwd_remote_eof) must NOT send EOF again.
+                            self.portfwd_streams
+                                .retain(|_, (cid, _, _)| *cid != conn_id);
+                            if let Ok(frame) = messenger::stream_frame(stdin_id, &[]) {
+                                self.send_tlv_frame(&frame);
+                            }
                             // Half-close: mark remote EOF; the conn closes
                             // once its outbuf drains (App helper decides).
                             app.portfwd_remote_eof(conn_id);
@@ -2417,12 +2422,27 @@ impl Session {
     fn build_download_command(&self, items: &[String]) -> String {
         match self.os {
             Some(Os::Windows) => {
-                // Concatenate all requested paths (items[1..] were ignored).
+                // P5: ReadAllBytes takes exactly one path - a multi-file
+                // request is zipped first (Compress-Archive, PS 5+) so the
+                // host receives a single PK archive it knows how to extract.
                 let paths: Vec<String> = items.iter().map(|p| p.replace('\'', "''")).collect();
-                format!(
-                    "powershell -NoProfile -Command \"[Convert]::ToBase64String([IO.File]::ReadAllBytes('{}'))\"",
-                    paths.join("','")
-                )
+                if items.len() > 1 {
+                    format!(
+                        "powershell -NoProfile -Command \"$t=[IO.Path]::GetTempFileName() + '.zip'; \
+                         Compress-Archive -Path @('{}') -DestinationPath $t -Force; \
+                         [Convert]::ToBase64String([IO.File]::ReadAllBytes($t)); Remove-Item $t\"",
+                        paths.join("','")
+                    )
+                } else {
+                    let path = items
+                        .first()
+                        .map(|p| p.replace('\'', "''"))
+                        .unwrap_or_default();
+                    format!(
+                        "powershell -NoProfile -Command \"[Convert]::ToBase64String([IO.File]::ReadAllBytes('{}'))\"",
+                        path
+                    )
+                }
             }
             _ => {
                 let mut quoted = Vec::new();

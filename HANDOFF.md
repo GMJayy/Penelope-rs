@@ -171,6 +171,41 @@ rc TOCTOU, basedir setter, terminal CSI, completions, cmd_payloads/dir,
 open.rs, low items) plus section 3.2 residues and perf section 5. The
 re-audit document (upload Bugs.md, re-audit at af86ba4) has exact locations.
 
+
+## Third audit round at 2cfbaf4 (Jan 2026) - status
+
+Found 6 new findings/regressions + 2 still-open conditionals + 30 open legacy.
+Fixed and pushed (4e07b73):
+
+- N1/3.1 CRITICAL: rustls 0.23 reader().read returns Err(WouldBlock) on an
+  EMPTY plaintext buffer (not Ok(0)) - host Transport::read AND agent
+  TlsClient::read now treat that as "pull more wire data". The integration
+  test passed only because the session died before the second read.
+- N2: throttle_portfwd deregisters while idle (WRITABLE with empty outbuf =
+  100% CPU spin); write_interest synced in throttle/resume; conn_data
+  re-registers a deregistered conn.
+- N3: portfwd EOF cleanup + stdin EOF run on the session itself (it is
+  taken out of the map during dispatch); stdin_id rides in
+  portfwd_streams (now a 3-tuple).
+- N4/N5/N6: download newline margin, flush_outbuf skipped for dead TLS
+  sessions, init_local_offset in App::new too.
+- C1 final: inner tool text capped at MAX_OUTPUT/8 BEFORE escaping.
+- C8 + quick lows: [::1] brackets, py_string_literal \n/\r/\0, http
+  checked_add, ConPtyShell artifact, ask() EINTR retry, rand_alpha
+  rejection sampling, Windows download items[1..], _EncReader bound.
+
+STILL OPEN (unchanged from the second audit doc, exact locations there):
+HTTP server hardening (2.6), FrameDecoder pre-negotiation noise (2.11
+residue), session injection/spool RAM (2.14), FTP client (2.15), agent
+signal/write details (3.3.5), App::ask now fixed; the remaining untouched
+list is unchanged except the quick lows above are done.
+
+CRITICAL RULE learned: rustls 0.23.x signals "empty plaintext" as
+Err(WouldBlock) from reader().read() - BOTH the host Transport and the
+agent TlsClient must translate that into read_tls. Any new TLS read path
+must follow this pattern; the existing tests do not exercise a second
+read after handshake completion.
+
 ## Testing rules
 
 - Integration tests live in `crates/penelope-core/tests/integration.rs` and

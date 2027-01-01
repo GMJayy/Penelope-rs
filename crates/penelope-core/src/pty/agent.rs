@@ -18,7 +18,12 @@ const AGENT_BODY: &str = include_str!("assets/agent_body.py");
 
 /// Python string literal for a path-like value (matches `repr()` for ASCII).
 fn py_string_literal(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\0', "\\0");
     format!("'{}'", escaped)
 }
 

@@ -138,7 +138,14 @@ pub fn parse_jump(entries: &[String]) -> Vec<JumpEndpoint> {
     entries
         .iter()
         .map(|entry| {
-            // Bracketed IPv6 [host]:port first; bare "::1" must stay a host.
+            // Bracketed IPv6 [host]:port first; bare "[::1]" loses its
+            // brackets (C8) and bare "::1" must stay a host.
+            if entry.starts_with('[') && entry.ends_with(']') && entry.len() > 2 {
+                return JumpEndpoint {
+                    host: entry[1..entry.len() - 1].to_string(),
+                    port: None,
+                };
+            }
             if let Some(close) = entry.rfind(']') {
                 if entry.starts_with('[') && close < entry.len() - 1 {
                     let host = &entry[1..close];

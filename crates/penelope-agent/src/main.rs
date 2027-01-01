@@ -395,7 +395,13 @@ impl TlsClient {
                     }
                     match self.conn.read_tls(&mut self.sock) {
                         Ok(0) => {
-                            let _ = self.conn.process_new_packets();
+                            let state = self
+                                .conn
+                                .process_new_packets()
+                                .map_err(|e| std::io::Error::other(format!("tls: {e}")))?;
+                            if state.plaintext_bytes_to_read() > 0 {
+                                continue;
+                            }
                             return Ok(0);
                         }
                         Ok(_) => {
@@ -403,10 +409,43 @@ impl TlsClient {
                                 .process_new_packets()
                                 .map_err(|e| std::io::Error::other(format!("tls: {e}")))?;
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            // Non-blocking socket, no wire data yet.
+                            return Err(e);
+                        }
                         Err(e) => return Err(e),
                     }
                 }
                 Ok(n) => return Ok(n),
+                // N1/3.1: empty decrypted plaintext surfaces as WouldBlock on
+                // rustls 0.23.x — pull more wire data instead of failing.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if self.conn.wants_write() {
+                        let _ = self.conn.write_tls(&mut self.sock);
+                    }
+                    match self.conn.read_tls(&mut self.sock) {
+                        Ok(0) => {
+                            let state = self
+                                .conn
+                                .process_new_packets()
+                                .map_err(|err| std::io::Error::other(format!("tls: {err}")))?;
+                            if state.plaintext_bytes_to_read() > 0 {
+                                continue;
+                            }
+                            return Ok(0);
+                        }
+                        Ok(_) => {
+                            self.conn
+                                .process_new_packets()
+                                .map_err(|err| std::io::Error::other(format!("tls: {err}")))?;
+                            continue;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -477,7 +516,9 @@ impl Sock {
 fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Result<(), String> {
     let stream = TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).ok();
-    let _ = stream.set_nonblocking(false);
+    // Non-blocking: the poll loop drives all I/O; blocking reads would
+    // stall the whole agent on a split TLS record.
+    let _ = stream.set_nonblocking(true);
     let mut sock: Sock = if tls {
         let client = TlsClient::connect(stream)?;
         Sock::Tls(Box::new(client))

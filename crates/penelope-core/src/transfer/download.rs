@@ -30,9 +30,11 @@ pub fn extract_download(
     windows: bool,
     items: &[String],
 ) -> Result<Vec<PathBuf>> {
-    // 3.2.8: reject oversize payloads BEFORE allocating the decoded copies.
-    // base64 is 4/3 of the binary size; both limits match MAX_UPLOAD_TOTAL.
-    if base64_text.len() > MAX_UPLOAD_TOTAL / 3 * 4 {
+    // 3.2.8/N4: reject oversize payloads BEFORE allocating the decoded
+    // copies. base64 is 4/3 of the binary size; allow a 5% margin for line
+    // wrapping (\n per 76 chars) so a full-size payload is not rejected.
+    let raw_cap = MAX_UPLOAD_TOTAL / 3 * 4;
+    if base64_text.len() > raw_cap + raw_cap / 20 {
         return Err(Error::Transfer("download exceeds size limit".to_string()));
     }
     let data = decode_base64(base64_text)?;

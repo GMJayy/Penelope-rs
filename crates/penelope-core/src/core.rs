@@ -297,6 +297,9 @@ impl App {
             pending_listeners: 0,
             signals,
         };
+        // N6: capture the timezone before the worker pool spawns, also for
+        // library users that do not go through the CLI main().
+        crate::util::init_local_offset();
         if app.interactive {
             app.register_terminal_input();
             app.register_signals();
@@ -1528,7 +1531,10 @@ impl App {
                         session.closed = true;
                     }
                 }
-                session.flush_outbuf();
+                if !session.closed {
+                    // N5: never re-flush a session just marked dead.
+                    session.flush_outbuf();
+                }
             }
             if !session.closed {
                 session.pump_upload_stream();
@@ -1969,6 +1975,16 @@ impl App {
         let Some(conn) = self.portfwd_conns.get_mut(&conn_id) else {
             return;
         };
+        // N2: a throttled conn may be fully deregistered; re-register
+        // READABLE so the event loop keeps driving it.
+        if conn.throttled {
+            conn.throttled = false;
+            let token = conn.token;
+            let _ = self
+                .poll
+                .registry()
+                .reregister(&mut conn.socket, token, Interest::READABLE);
+        }
         if conn.outbuf.is_empty() {
             match conn.socket.write(payload) {
                 Ok(n) if n == payload.len() => return,
@@ -2002,7 +2018,7 @@ impl App {
             self.with_session(sid, |_, session| {
                 session
                     .portfwd_streams
-                    .retain(|_, (cid, _)| *cid != conn_id);
+                    .retain(|_, (cid, _, _)| *cid != conn_id);
             });
         }
         if let Some(mut conn) = existing {
@@ -2015,7 +2031,7 @@ impl App {
             self.with_session(session_id, |_, session| {
                 session
                     .portfwd_streams
-                    .retain(|_, (cid, _)| *cid != conn_id);
+                    .retain(|_, (cid, _, _)| *cid != conn_id);
                 if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &[]) {
                     session.send_tlv_frame(&frame);
                 }
@@ -2139,10 +2155,10 @@ impl App {
             return;
         }
         let token = conn.token;
-        let interest = if conn.throttled {
-            // Paused: WRITABLE only (target->client still drains; session
-            // drain re-arms READABLE via resume_portfwd_throttle).
-            Interest::WRITABLE
+        // N2: while throttled, only register WRITABLE when there is pending
+        // local data to flush; an empty outbuf would busy-loop.
+        let interest = if conn.throttled && conn.outbuf.is_empty() {
+            Interest::READABLE
         } else if enable {
             Interest::READABLE | Interest::WRITABLE
         } else {
@@ -2155,6 +2171,9 @@ impl App {
             .is_ok()
         {
             conn.write_interest = enable;
+            if interest == Interest::READABLE {
+                conn.throttled = false;
+            }
         }
     }
 
@@ -2176,17 +2195,26 @@ impl App {
     }
 
     /// Pause READABLE for a portfwd connection while the session drains.
+    /// N2: with an empty local outbuf, WRITABLE fires instantly and spins —
+    /// keep only READABLE-suppressed idle interest (none) until data needs
+    /// flushing or the session re-arms us.
     fn throttle_portfwd(&mut self, conn_id: u64) {
         let Some(conn) = self.portfwd_conns.get_mut(&conn_id) else {
             return;
         };
         conn.throttled = true;
+        conn.write_interest = false;
         let token = conn.token;
-        let interest = Interest::WRITABLE;
-        let _ = self
-            .poll
-            .registry()
-            .reregister(&mut conn.socket, token, interest);
+        if conn.outbuf.is_empty() {
+            // Nothing to flush: deregister entirely. resume_portfwd_throttle
+            // (session drain) or the next portfwd_conn_data re-registers.
+            let _ = self.poll.registry().deregister(&mut conn.socket);
+        } else {
+            let _ = self
+                .poll
+                .registry()
+                .reregister(&mut conn.socket, token, Interest::WRITABLE);
+        }
     }
 
     /// Re-arm READABLE for throttled portfwd connections of a session once
@@ -2207,10 +2235,22 @@ impl App {
             .map(|(id, _)| *id)
             .collect();
         for conn_id in ids {
+            let (wants_write, token) = match self.portfwd_conns.get_mut(&conn_id) {
+                Some(conn) => {
+                    // N2: keep write_interest consistent with reality.
+                    let wants = !conn.outbuf.is_empty();
+                    conn.throttled = false;
+                    conn.write_interest = wants;
+                    (wants, conn.token)
+                }
+                None => continue,
+            };
+            let interest = if wants_write {
+                Interest::READABLE | Interest::WRITABLE
+            } else {
+                Interest::READABLE
+            };
             if let Some(conn) = self.portfwd_conns.get_mut(&conn_id) {
-                conn.throttled = false;
-                let token = conn.token;
-                let interest = Interest::READABLE | Interest::WRITABLE;
                 let _ = self
                     .poll
                     .registry()
@@ -2241,6 +2281,9 @@ impl App {
                 )];
                 match nix::poll::poll(&mut pfd, nix::poll::PollTimeout::NONE) {
                     Ok(_) => {}
+                    // EINTR (e.g. SIGWINCH on resize): retry, never abandon
+                    // an in-flight prompt.
+                    Err(nix::errno::Errno::EINTR) => continue,
                     Err(_) => return None,
                 }
                 let mut byte = [0u8; 1];
@@ -2250,6 +2293,7 @@ impl App {
                 ) {
                     Ok(0) => return None,
                     Ok(_) => {}
+                    Err(nix::errno::Errno::EINTR) => continue,
                     Err(_) => return None,
                 }
                 let b = byte[0];

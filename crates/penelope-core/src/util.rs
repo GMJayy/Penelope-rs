@@ -194,12 +194,21 @@ pub fn shell_unescape(s: &str) -> String {
 /// Generate a random alphabetic string of `len` characters using the OS RNG.
 pub fn rand_alpha(len: usize) -> Result<String> {
     const ALPHABET: &[u8; 52] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut buf = vec![0u8; len];
-    fill_random(&mut buf)?;
-    Ok(buf
-        .into_iter()
-        .map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
-        .collect())
+    // 256 = 4*52 + 48: rejection sampling keeps the distribution uniform.
+    let mut out = String::with_capacity(len);
+    while out.len() < len {
+        let mut buf = [0u8; 32];
+        fill_random(&mut buf)?;
+        for b in buf {
+            if (b as usize) < ALPHABET.len() {
+                out.push(ALPHABET[b as usize] as char);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Fill a buffer with OS randomness.

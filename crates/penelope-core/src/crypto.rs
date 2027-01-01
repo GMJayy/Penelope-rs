@@ -380,6 +380,8 @@ class _EncReader:
                 return None
             self.buf += chunk
         total = struct.unpack('!I', self.buf[:4])[0]
+        if total < 28 or total > 4194304:
+            return None
         while len(self.buf) < 4 + total:
             chunk = self.sock.recv(4096)
             if not chunk:

@@ -195,12 +195,49 @@ impl Transport {
                                 .map_err(|e| std::io::Error::other(format!("tls: {e}")))?;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            // No wire data yet; the caller waits on the poll.
                             return Err(e);
                         }
                         Err(e) => return Err(e),
                     }
                 }
                 Ok(n) => return Ok(n),
+                // N1: an EMPTY decrypted buffer surfaces as WouldBlock on
+                // rustls 0.23.x, NOT as Ok(0). Treat it as "need more wire
+                // data": read_tls + process_new_packets, then retry (and
+                // only surface WouldBlock when the wire itself is drained).
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if conn.wants_write() {
+                        while conn.wants_write() {
+                            match conn.write_tls(&mut self.sock) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                    match conn.read_tls(&mut self.sock) {
+                        Ok(0) => {
+                            let state = conn
+                                .process_new_packets()
+                                .map_err(|err| std::io::Error::other(format!("tls: {err}")))?;
+                            if state.plaintext_bytes_to_read() > 0 {
+                                continue;
+                            }
+                            return Ok(0);
+                        }
+                        Ok(_) => {
+                            conn.process_new_packets()
+                                .map_err(|err| std::io::Error::other(format!("tls: {err}")))?;
+                            continue;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }

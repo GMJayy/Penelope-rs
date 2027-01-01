@@ -991,6 +991,18 @@ enum ToolOutcome {
     Pending,
 }
 
+/// Like `truncate_output` but with an explicit cap (char-boundary safe).
+fn truncate_output_inner(text: &str, cap: usize) -> (String, bool) {
+    if text.len() <= cap {
+        return (text.to_string(), false);
+    }
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
 fn truncate_output(text: &str) -> (String, bool) {
     if text.len() <= MAX_OUTPUT {
         return (text.to_string(), false);
@@ -1010,7 +1022,11 @@ fn tool_result_value(pending: &McpPending, result: std::result::Result<Value, St
             } else {
                 serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
             };
-            let (clamped, truncated) = truncate_output(&text);
+            // C1 (final form): the inner text is embedded as an escaped JSON
+            // string - control chars expand up to 6x. Cap it so even the
+            // worst case always fits the output queue.
+            const INNER_CAP: usize = MAX_OUTPUT / 8;
+            let (clamped, truncated) = truncate_output_inner(&text, INNER_CAP);
             let final_text = if truncated {
                 format!("{}\n...[truncated, {} bytes total]", clamped, text.len())
             } else {

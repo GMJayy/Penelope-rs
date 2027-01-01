@@ -183,6 +183,12 @@ try:
 						if __type == 'S'.encode():
 							pid = os.fork()
 							if pid == 0:
+								# 7a: restore default handlers - SIG_IGN
+								# was set for the agent main loop and is
+								# inherited across fork/exec.
+								signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+								signal.signal(signal.SIGINT, signal.SIG_DFL)
+								signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 								os.dup2(stdin_stream._read, 0)
 								os.dup2(stdout_stream._write, 1)
 								os.dup2(stderr_stream._write, 2)

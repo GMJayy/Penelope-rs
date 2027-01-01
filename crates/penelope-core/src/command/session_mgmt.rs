@@ -188,10 +188,17 @@ pub fn cmd_kill(app: &mut App, args: &str) -> bool {
 }
 
 /// `dir [SessionID]`.
-pub fn cmd_dir(app: &mut App, _args: &str) -> bool {
-    let folder = app
-        .menu
-        .selected
+pub fn cmd_dir(app: &mut App, args: &str) -> bool {
+    // Explicit [SessionID] argument wins over the selected session.
+    let id = match args.trim().parse::<u32>() {
+        Ok(id) if app.sessions.contains_key(&id) => Some(id),
+        Ok(_) => {
+            app.logger.cmdlog_warning("Invalid SessionID");
+            return false;
+        }
+        Err(_) => app.menu.selected,
+    };
+    let folder = id
         .and_then(|id| app.sessions.get(&id))
         .map(|s| s.directory.clone())
         .unwrap_or_else(|| app.options.basedir.clone());

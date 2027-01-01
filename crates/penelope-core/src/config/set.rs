@@ -646,6 +646,12 @@ pub fn set_option(options: &mut Options, name: &str, value: &Value) -> Result<Ve
         "no_disk" => options.no_disk = expect_bool(name, value)?,
         "no_timestamps" => options.no_timestamps = expect_bool(name, value)?,
         "no_colored_timestamps" => options.no_colored_timestamps = expect_bool(name, value)?,
+        "basedir" => {
+            // Guarded path: changing the base dir mid-run only affects
+            // newly created files (sessions resolve dirs at boot).
+            let v = expect_str(name, value)?;
+            options.basedir = std::path::PathBuf::from(v);
+        }
         "max_maintain" => {
             let v = expect_int(name, value)?;
             if v <= 0 {

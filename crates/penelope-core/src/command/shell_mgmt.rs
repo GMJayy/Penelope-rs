@@ -215,34 +215,44 @@ pub fn cmd_payloads(app: &mut App, args: &str) -> bool {
         return false;
     }
     let lines_tokens = split_args(args.trim());
-    let (listener_ids, filter) = if let Some(first) = lines_tokens.first() {
-        if let Ok(id) = first.parse::<u32>() {
-            if app.listeners.contains_key(&id) {
-                let filter = lines_tokens.get(1).cloned();
-                (vec![id], filter)
-            } else {
+    // 13: the three parameter kinds were mixed positionally (a Listener ID
+    // in slot 1 made `payloads 1 linux` treat "linux" as the interface
+    // filter). Classify each token: numeric = Listener ID, a known OS name
+    // = target OS, anything else = interface filter.
+    let os_names = ["windows", "linux", "unix", "both"];
+    let mut listener_ids: Vec<u32> = Vec::new();
+    let mut filter: Option<String> = None;
+    let mut os_arg: Option<TargetOs> = None;
+    let mut explicit_ids = false;
+    for token in &lines_tokens {
+        if let Ok(id) = token.parse::<u32>() {
+            if !app.listeners.contains_key(&id) {
                 app.logger.cmdlog_warning("Invalid Listener ID");
                 return false;
             }
-        } else {
-            let mut ids: Vec<u32> = app.listeners.keys().copied().collect();
-            ids.sort();
-            (ids, Some(first.clone()))
+            listener_ids.push(id);
+            explicit_ids = true;
+        } else if os_names.contains(&token.to_lowercase().as_str()) {
+            os_arg = Some(TargetOs::parse(token).unwrap_or(TargetOs::Both));
+        } else if filter.is_none() {
+            filter = Some(token.clone());
         }
+    }
+    let listener_ids = if explicit_ids {
+        listener_ids
     } else {
         let ids = ask_listener(app);
         if ids.is_empty() {
             return false;
         }
-        (ids, None)
+        ids
     };
-    let target_os = if let Some(token) = lines_tokens.get(1) {
-        TargetOs::parse(token).unwrap_or(TargetOs::Both)
-    } else {
-        match ask_target_os(app) {
+    let target_os = match os_arg {
+        Some(os) => os,
+        None => match ask_target_os(app) {
             Some(os) => os,
             None => return false,
-        }
+        },
     };
     let interfaces = app.interfaces();
     let mut outputs: BTreeMap<u32, String> = BTreeMap::new();

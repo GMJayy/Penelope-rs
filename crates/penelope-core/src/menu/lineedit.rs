@@ -76,11 +76,26 @@ impl LineEditor {
         }
     }
 
-    /// Persist history to a file (bounded by `max`).
+    /// Persist history to a file (bounded by `max`). Owner-only: history can
+    /// contain sensitive commands.
     pub fn save_history(&self, path: &Path, max: usize) {
         let start = self.history.len().saturating_sub(max);
         let content = self.history[start..].join("\n");
-        let _ = std::fs::write(path, content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .and_then(|mut f| f.write_all(content.as_bytes()));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::write(path, content);
+        }
     }
 
     /// All history entries.
@@ -88,13 +103,19 @@ impl LineEditor {
         &self.history
     }
 
-    /// Push a submitted line onto the in-memory history.
+    /// Push a submitted line onto the in-memory history. Capped so a long
+    /// session cannot grow the buffer without bound.
     pub fn push_history(&mut self, line: &str) {
+        const MAX_IN_MEMORY: usize = 2000;
         if line.is_empty() {
             return;
         }
         if self.history.last().map(|h| h.as_str()) != Some(line) {
             self.history.push(line.to_string());
+            if self.history.len() > MAX_IN_MEMORY {
+                let drop = self.history.len() - MAX_IN_MEMORY;
+                self.history.drain(..drop);
+            }
         }
         self.history_pos = self.history.len();
         self.draft.clear();

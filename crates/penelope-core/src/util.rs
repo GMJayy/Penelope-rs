@@ -166,7 +166,7 @@ pub fn shell_quote(s: &str) -> String {
 pub fn shell_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if " '\"\\;&(|<>=:".contains(c) {
+        if " '\"\\;&(|<>=:$`!~*?[]{#\n\r\t".contains(c) {
             out.push('\\');
         }
         out.push(c);

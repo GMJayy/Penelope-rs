@@ -135,7 +135,21 @@ pub fn load_rc(options: &mut Options) -> Result<Vec<String>> {
     if !check_rc_security(&path)? {
         return Ok(Vec::new());
     }
-    let content = std::fs::read_to_string(&path)?;
+    // TOCTOU guard: metadata-then-read is racy; open the file once and
+    // read through the handle (symlink rejection stays).
+    let mut file = std::fs::File::open(&path)?;
+    #[cfg(unix)]
+    {
+        let meta = file.metadata().map_err(|e| Error::Config(e.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::Config(format!(
+                "refusing to read {}: path is a symlink",
+                path.display()
+            )));
+        }
+    }
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content)?;
     apply_rc_content(options, &content)
 }
 

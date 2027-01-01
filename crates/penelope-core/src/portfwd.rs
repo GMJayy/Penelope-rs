@@ -17,12 +17,23 @@ pub fn relay_code(rhost: &str, rport: u16, buf_size: usize) -> String {
     let host = escape_py(rhost);
     format!(
         r#"import socket, select, errno, sys
-client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+# Dual-stack: resolve the host and try every address family in order.
+_addrs = []
 try:
-    client.connect(('{host}', {rport}))
-    connected = True
+    for _info in socket.getaddrinfo('{host}', {rport}, 0, socket.SOCK_STREAM):
+        _addrs.append(_info[4])
 except socket.error:
-    connected = False
+    _addrs = []
+client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+connected = False
+for _addr in _addrs:
+    try:
+        client = socket.socket(_addr[0], socket.SOCK_STREAM)
+        client.connect(_addr)
+        connected = True
+        break
+    except socket.error:
+        continue
 if connected:
     client.setblocking(False)
     pending = "".encode()
@@ -95,7 +106,9 @@ mod tests {
     #[test]
     fn relay_code_connects_to_target() {
         let code = relay_code("127.0.0.1", 3306, 32768);
-        assert!(code.contains("client.connect(('127.0.0.1', 3306))"));
+        // Dual-stack resolver: connects come from getaddrinfo results.
+        assert!(code.contains("socket.getaddrinfo('127.0.0.1', 3306"));
+        assert!(code.contains("client.connect(_addr)"));
         assert!(code.contains("stdin_stream.read(32768)"));
         assert!(code.contains("stdout_stream.write(data)"));
     }

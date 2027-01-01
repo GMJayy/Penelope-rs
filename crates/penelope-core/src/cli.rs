@@ -16,14 +16,53 @@ pub enum CliError {
 
 /// Pre-scan arguments for `--no-disk` (needed before options are created).
 pub fn wants_no_disk(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--no-disk")
+    // Stop at "--": everything after it belongs to the SSH command.
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--no-disk" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Normalize multi-character single-dash options to their long forms so the
 /// option parser can handle them.
 fn normalize_args(args: &[String]) -> Vec<String> {
+    // Options that take a value: the NEXT argument is data, never a flag to
+    // translate (e.g. `penelope -K -dd` passes "-dd" as the passphrase).
+    const VALUE_FLAGS: &[&str] = &[
+        "-p",
+        "-i",
+        "-c",
+        "-j",
+        "-m",
+        "-ms",
+        "-N",
+        "-s",
+        "-prefix",
+        "-u",
+        "--ports",
+        "--interface",
+        "--connect",
+        "--jump",
+        "--maintain",
+        "--max-sessions",
+        "--no-bins",
+        "--serve",
+        "--url-prefix",
+        "--upload",
+        "--upload-dir",
+        "--mcp-host",
+        "--mcp-port",
+        "--mcp-token",
+        "--key",
+    ];
     let mut out = Vec::with_capacity(args.len());
     let mut passthrough = false;
+    let mut expect_value = false;
     for arg in args {
         if passthrough {
             out.push(arg.clone());
@@ -32,6 +71,11 @@ fn normalize_args(args: &[String]) -> Vec<String> {
         if arg == "--" {
             passthrough = true;
             out.push(arg.clone());
+            continue;
+        }
+        if expect_value {
+            out.push(arg.clone());
+            expect_value = false;
             continue;
         }
         let mapped = match arg.as_str() {
@@ -43,6 +87,9 @@ fn normalize_args(args: &[String]) -> Vec<String> {
             "-dd" => "--dev-mode",
             other => other,
         };
+        if VALUE_FLAGS.contains(&mapped) {
+            expect_value = true;
+        }
         out.push(mapped.to_string());
     }
     out

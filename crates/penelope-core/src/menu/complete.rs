@@ -208,7 +208,16 @@ pub fn complete_local_path(_app: &App, line: &str) -> Completion {
         token.clone()
     };
     let mut candidates = Vec::new();
-    let pattern = format!("{}*", expanded);
+    // Escape glob metacharacters in the literal prefix so a directory named
+    // "foo[1]" does not act as a character class; the trailing * stays live.
+    let escaped_prefix = expanded
+        .chars()
+        .map(|c| match c {
+            '*' | '?' | '[' | ']' => format!("\\{}", c),
+            c => c.to_string(),
+        })
+        .collect::<String>();
+    let pattern = format!("{}*", escaped_prefix);
     if let Ok(entries) = glob::glob(&pattern) {
         for entry in entries.flatten() {
             let mut rendered = entry.display().to_string();

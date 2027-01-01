@@ -72,7 +72,10 @@ impl Logger {
     }
 
     fn emit(&self, prefix: &str, ansi: &str, message: &str, _force: bool) {
-        let rendered = paint(&format!("{} {}", prefix, message), ansi);
+        // 8a: messages can embed remote output; strip escape sequences so
+        // the stderr console cannot be attacked by terminal control codes.
+        let safe = crate::util::strip_ansi(message);
+        let rendered = paint(&format!("{} {}", prefix, safe), ansi);
         eprintln!("{}", rendered);
         self.write_files(prefix, message);
     }
@@ -267,7 +270,7 @@ impl SessionLog {
             return Ok(());
         }
         let log_user = user
-            .replace(['\\', '/'], "_")
+            .replace(['\\', '/', '<', '>', ':', '"', '|', '?', '*'], "_")
             .replace('(', "_")
             .replace(')', "");
         let filename = format!("{}-{}.log", filename_timestamp(), log_user);
@@ -305,7 +308,7 @@ impl SessionLog {
             });
         }
         let log_user = user
-            .replace(['\\', '/'], "_")
+            .replace(['\\', '/', '<', '>', ':', '"', '|', '?', '*'], "_")
             .replace('(', "_")
             .replace(')', "");
         let filename = format!("{}-{}.log", filename_timestamp(), log_user);

@@ -263,13 +263,28 @@ pub fn which(binary: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let mut exts: Vec<String> = vec![String::new()];
     if cfg!(windows) {
-        exts = vec![
-            ".exe".to_string(),
-            ".cmd".to_string(),
-            ".bat".to_string(),
-            ".com".to_string(),
-            String::new(),
-        ];
+        // 18: honor PATHEXT when the target defines it, else the default
+        // executable extension list.
+        exts = std::env::var("PATHEXT")
+            .ok()
+            .map(|value| {
+                let mut list: Vec<String> = value
+                    .split(';')
+                    .filter(|e| !e.is_empty())
+                    .map(|e| e.to_string())
+                    .collect();
+                list.push(String::new());
+                list
+            })
+            .unwrap_or_else(|| {
+                vec![
+                    ".exe".to_string(),
+                    ".cmd".to_string(),
+                    ".bat".to_string(),
+                    ".com".to_string(),
+                    String::new(),
+                ]
+            });
     }
     for dir in std::env::split_paths(&path) {
         if dir.as_os_str().is_empty() {

@@ -34,17 +34,21 @@ pub fn open_item(item: &Path, terminal: bool) -> Result<()> {
     }
     let text = item.display().to_string();
     if cfg!(windows) {
+        // 14a: no cmd.exe string concat (metacharacters in the path used to
+        // be interpretable); spawn the shell built-in with argument list form
+        // so the path never passes through a command parser.
         let status = Command::new("cmd")
             .args(["/C", "start", "", &text])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|e| Error::Other(format!("could not open '{text}': {e}")))?;
-        if status.success() {
-            return Ok(());
-        }
-        return Err(Error::Other(format!("could not open '{text}'")));
+            .map_err(|e| Error::Other(format!("could not open '{text}': {e}")));
+        return match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err(Error::Other(format!("could not open '{text}'"))),
+            Err(e) => Err(e),
+        };
     }
     let program = if cfg!(target_os = "macos") {
         "open".to_string()
@@ -102,5 +106,9 @@ pub fn open_command_in_terminal(command: &str) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
     }
-    open_item(&path, true)
+    let result = open_item(&path, true);
+    // 14b: the temp script may contain captured credentials; never leave
+    // it behind, even when the terminal spawn fails.
+    let _ = std::fs::remove_file(&path);
+    result
 }

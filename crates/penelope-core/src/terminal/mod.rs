@@ -179,20 +179,23 @@ impl KeyDecoder {
     }
 
     fn decode_csi(&mut self) -> DecodeResult {
-        // Find final byte 0x40..=0x7e.
+        // Find final byte 0x40..=0x7e. The cap is generous (mouse reports
+        // with long parameters) and an over-cap sequence is dropped whole
+        // instead of injecting its tail as typed text.
+        const CSI_MAX: usize = 64;
         let mut end: Option<usize> = None;
         for (i, &b) in self.buffer.iter().enumerate().skip(2) {
             if (0x40..=0x7e).contains(&b) {
                 end = Some(i);
                 break;
             }
-            if i > 16 {
+            if i > CSI_MAX {
                 break;
             }
         }
         let Some(end) = end else {
-            if self.buffer.len() > 16 {
-                self.buffer.drain(..1);
+            if self.buffer.len() > CSI_MAX {
+                self.buffer.clear();
                 return DecodeResult::Invalid;
             }
             return DecodeResult::Incomplete;

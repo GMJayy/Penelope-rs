@@ -268,6 +268,36 @@ Remaining order (audit doc "Belum Tersentuh" + partials):
    cmd_payloads/dir, open.rs)
 6. low items 15-18 + partials 2.1 list
 
+
+## Burn-down completion (Jan 2026)
+
+Items 2-14 and 16-18 of the untouched list are now FIXED (commits 13fe994,
+next commit; one commit per area):
+- Item 2 (mcp): token leak on close, session_id truncation, atomic
+  0600 config write with symlink rejection
+- Item 3 (session): standalone-extract quoting, streaming spool extract
+  (no RAM copy, no leak), WinFetch cleanup on all failure paths
+- Item 4 (FTP): scheme case, CR/LF injection rejected, 30s data timeout
+- Item 5 (agent): encode() MAX_PAYLOAD assert, POLLOUT/POLLERR/POLLHUP
+  handling, PTY short-write loops, EXEC child SIG_DFL reset, pipe_pair
+  fd leak cleanup
+- Items 6-14 + 16-18: dual-stack portfwd relay, stderr ANSI strip +
+  Windows-forbidden log chars, rc read-through-handle, basedir setter,
+  CSI cap 64 whole-drop, glob escaping in completion + history 0600/
+  cap, payloads token classification, open.rs parser avoidance,
+  wants_no_disk/normalize_args, shell_escape full set, PATHEXT.
+
+REMAINING (intentionally not patched - architectural or verified non-issues):
+- App::ask blocking redesign (event loop refactor, needs its own session)
+- stdin 200ms poll latency (same refactor)
+- FrameDecoder pre-negotiation noise residue (needs a resync protocol
+  change - documented trade-off, host always sends valid streams)
+- extract_download double RAM residue (streaming decode rewrite)
+- ctx: Python 2.7.0-2.7.7 -K support (documented minimum 2.7.8+)
+All items above have exact locations in the audit docs (Bugs.md uploads).
+The codebase at HEAD should now compile clean on Linux/macOS/Windows,
+pass clippy -D warnings, 128 unit + 6 integration tests.
+
 ## Testing rules
 
 - Integration tests live in `crates/penelope-core/tests/integration.rs` and

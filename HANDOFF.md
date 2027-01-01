@@ -145,6 +145,32 @@ TOCTOU), 4.3 4.4 4.5-residue, and the perf items in section 5 of the audit
 The WorkerPool Drop must NOT join worker threads (hang reproduced);
 catch_unwind must stay on the job call.
 
+
+## Re-audit at af86ba4 (Jan 2026) - status
+
+A follow-up audit found 9 regressions from the fix batch + 9 new conditional
+bugs + 33 open/partial legacy items. Fixed and pushed (3491702):
+
+- ALL 9 regressions (R1-R9): portfwd data[..n] corruption (critical), MCP
+  closing/100% CPU spin (critical), portfwd backpressure re-arm, agent
+  feed buffer cap, timezone init before threads, MCP 500 phrase, rc quote
+  escapes, cfg(test), single EOF site + token leaks.
+- ALL 9 conditionals (C1-C9): MCP adaptive shrink for JSON escaping,
+  loud proxy failures, agent exec-pipe EOF frames, TLS read-during-full-
+  send-buffer, WriteZero fatal, cross-session stream cleanup, Python
+  version guard for -K, [::1] bracket parsing, idempotent close_stdin.
+- Partial legacy wins: worker-panic-safe DNS accounting, portfwd
+  remote_closed half-close wired end to end, utf8 error_len consumption,
+  multipart boundary/filename case-insensitive, download limits aligned.
+
+STILL OPEN: the untouched list in section 3.3 of the re-audit doc
+(http_server hardening, mcp token/atomic write, session injection & spool
+RAM, FTP client, agent signal/write details, App::ask blocking, portfwd
+AF_INET, python agent details, log sanitizer, py_string_literal escapes,
+rc TOCTOU, basedir setter, terminal CSI, completions, cmd_payloads/dir,
+open.rs, low items) plus section 3.2 residues and perf section 5. The
+re-audit document (upload Bugs.md, re-audit at af86ba4) has exact locations.
+
 ## Testing rules
 
 - Integration tests live in `crates/penelope-core/tests/integration.rs` and

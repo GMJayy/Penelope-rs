@@ -144,8 +144,9 @@ fn extract_disposition_filename(value: &str) -> Option<String> {
 
 /// Minimal FTP client supporting RETR over PASV.
 fn ftp_download(url: &str) -> Result<(String, Vec<u8>)> {
+    // Case-insensitive scheme (FTP:// used to fail).
     let rest = url
-        .strip_prefix("ftp://")
+        .get(6..)
         .ok_or_else(|| Error::Http("invalid FTP URL".to_string()))?;
     let (auth, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx + 1..]),
@@ -194,6 +195,15 @@ fn ftp_download(url: &str) -> Result<(String, Vec<u8>)> {
         }
     };
     read_reply("220")?;
+    if user.contains('\r') || user.contains('\n') {
+        return Err(Error::Http("FTP user contains CR/LF".to_string()));
+    }
+    if password.contains('\r') || password.contains('\n') {
+        return Err(Error::Http("FTP password contains CR/LF".to_string()));
+    }
+    if path.contains('\r') || path.contains('\n') {
+        return Err(Error::Http("FTP path contains CR/LF".to_string()));
+    }
     conn.write_all(format!("USER {}\r\n", user).as_bytes())
         .map_err(|e| Error::Http(e.to_string()))?;
     let user_reply = read_reply("2").or_else(|_| read_reply("3"))?;
@@ -231,8 +241,14 @@ fn ftp_download(url: &str) -> Result<(String, Vec<u8>)> {
         nums[3],
         nums[4] * 256 + nums[5]
     );
-    let mut data_conn = TcpStream::connect(&data_addr)
+    let data_addr: std::net::SocketAddr = data_addr
+        .parse()
+        .map_err(|e| Error::Http(format!("FTP PASV parse failed: {e}")))?;
+    let mut data_conn = TcpStream::connect_timeout(&data_addr, std::time::Duration::from_secs(30))
         .map_err(|e| Error::Http(format!("FTP data connect failed: {e}")))?;
+    data_conn
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .map_err(|e| Error::Http(format!("FTP data timeout failed: {e}")))?;
     conn.write_all(format!("RETR {}\r\n", path).as_bytes())
         .map_err(|e| Error::Http(e.to_string()))?;
     read_reply("1")?;

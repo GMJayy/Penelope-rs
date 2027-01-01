@@ -2372,17 +2372,67 @@ impl Session {
             app.logger
                 .error(&format!("download stream ended with: {e}"));
         }
+        // 3b: stream the archive off disk (no full RAM copy) and always
+        // remove the spool file, on success AND on failure.
         let result = match spooled {
             Some((path, file, total)) => {
                 drop(file);
                 if total == 0 {
+                    let _ = std::fs::remove_file(&path);
                     Err(crate::error::Error::Transfer(
                         "target returned no data".to_string(),
                     ))
                 } else {
-                    let data = std::fs::read(&path).unwrap_or_default();
-                    let _ = std::fs::remove_file(&path);
-                    crate::transfer::download::extract_archive_bytes(&data, &dest)
+                    match std::fs::File::open(&path) {
+                        Ok(file) => {
+                            let decoder = flate2::read::GzDecoder::new(file);
+                            let mut archive = tar::Archive::new(decoder);
+                            let mut files = Vec::new();
+                            let extract = (|| -> std::result::Result<(), String> {
+                                for entry in archive
+                                    .entries()
+                                    .map_err(|e| format!("cannot read archive: {e}"))?
+                                {
+                                    let mut entry =
+                                        entry.map_err(|e| format!("bad archive entry: {e}"))?;
+                                    let path = entry
+                                        .path()
+                                        .map_err(|e| format!("bad archive path: {e}"))?
+                                        .into_owned();
+                                    if !crate::transfer::download::safe_entry_path(&path) {
+                                        continue;
+                                    }
+                                    let out_path = dest.join(&path);
+                                    let is_dir = entry.header().entry_type().is_dir();
+                                    if is_dir {
+                                        std::fs::create_dir_all(&out_path)
+                                            .map_err(|e| format!("mkdir failed: {e}"))?;
+                                        continue;
+                                    }
+                                    if let Some(parent) = out_path.parent() {
+                                        std::fs::create_dir_all(parent)
+                                            .map_err(|e| format!("mkdir failed: {e}"))?;
+                                    }
+                                    entry
+                                        .unpack(&out_path)
+                                        .map_err(|e| format!("extract failed: {e}"))?;
+                                    files.push(out_path);
+                                }
+                                Ok(())
+                            })();
+                            let _ = std::fs::remove_file(&path);
+                            match extract {
+                                Ok(()) => Ok(files),
+                                Err(e) => Err(crate::error::Error::Transfer(e)),
+                            }
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&path);
+                            Err(crate::error::Error::Transfer(format!(
+                                "cannot reopen spool: {e}"
+                            )))
+                        }
+                    }
                 }
             }
             None => Err(crate::error::Error::Transfer(
@@ -2517,7 +2567,20 @@ impl Session {
                 follow_up,
                 ..
             } => {
+                // WinFetch cleanup on ANY failure path: the file server and
+                // temp files used to leak when the marker exec failed outright.
                 if failed {
+                    if let UploadStage::WinFetch {
+                        server_id,
+                        temp_files,
+                        ..
+                    } = stage
+                    {
+                        app.stop_file_server(server_id);
+                        for path in &temp_files {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
                     app.logger.error("upload command failed");
                     if let Some(p) = mcp {
                         app.mcp_complete_upload(&p, Err("upload failed".to_string()));
@@ -2859,8 +2922,11 @@ impl Session {
             Some((d, _)) => d.to_string(),
             None => ".".to_string(),
         };
+        // Injection guard: dest/dir came from target-controlled temp paths.
+        let q_dest = util::shell_quote(dest);
+        let q_dir = util::shell_quote(&dir);
         let cmd = format!(
-            "tar -xzf {dest} -C {dir} 2>/dev/null && rm -f {dest} && {dir}/python/bin/python3 -c \"import sys;print(sys.executable)\""
+            "tar -xzf {q_dest} -C {q_dir} 2>/dev/null && rm -f {q_dest} && {q_dir}/python/bin/python3 -c \"import sys;print(sys.executable)\""
         );
         self.current_task = Some(TaskRun::Standalone {
             dest: Some(dest.to_string()),

@@ -148,30 +148,51 @@ pub fn load_config(basedir: &Path) -> McpConfig {
 pub fn save_config(basedir: &Path, config: &McpConfig) -> Result<()> {
     std::fs::create_dir_all(basedir)?;
     let path = config_path(basedir);
+    // Never write through a symlink planted at the config path.
+    if path.symlink_metadata().is_ok() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::Mcp(format!(
+                "refusing to write {}: path is a symlink",
+                path.display()
+            )));
+        }
+    }
     let data = serde_json::to_vec(config)
         .map_err(|e| Error::Mcp(format!("cannot serialize mcp config: {e}")))?;
+    // Atomic write: temp file in the same directory, then rename over the
+    // destination (a crash mid-write can no longer leave a truncated config).
+    let tmp_path = path.with_extension("json.tmp");
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(&path)?;
-        // fchmod removes any pre-existing looser mode before data is written.
-        unsafe {
-            nix::libc::fchmod(file.as_raw_fd(), 0o600);
-        }
+            .open(&tmp_path)?;
         file.write_all(&data)?;
         file.flush()?;
+        std::fs::rename(&tmp_path, &path)?;
     }
     #[cfg(not(unix))]
     {
-        let mut file = std::fs::File::create(&path)?;
+        let mut file = std::fs::File::create(&tmp_path)?;
         file.write_all(&data)?;
         file.flush()?;
+        std::fs::rename(&tmp_path, &path)?;
+    }
+    #[cfg(unix)]
+    {
+        // The rename carries the temp file's mode; re-tighten on the final
+        // path in case it pre-existed with looser permissions.
+        use std::os::unix::io::AsRawFd;
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            unsafe {
+                nix::libc::fchmod(file.as_raw_fd(), 0o600);
+            }
+        }
     }
     Ok(())
 }
@@ -596,6 +617,10 @@ impl App {
             self.mcp_conns.insert(conn_id, conn);
         } else {
             let _ = self.poll.registry().deregister(&mut conn.stream);
+            // The connection is gone: free its token entry too (it leaked
+            // until process exit).
+            self.tokens
+                .retain(|_, k| !matches!(k, TokenKind::McpConn(id) if *id == conn_id));
         }
     }
 }
@@ -669,18 +694,20 @@ fn parse_session_id(args: &Value) -> std::result::Result<u32, String> {
     let value = args
         .get("session_id")
         .ok_or_else(|| "session_id must be an integer".to_string())?;
+    // Truncating u64 -> u32 silently mapped huge ids onto valid sessions
+    // (e.g. 4294967297 -> 1). Reject anything out of range instead.
     if let Some(n) = value.as_u64() {
-        return Ok(n as u32);
+        return u32::try_from(n).map_err(|_| "session_id out of range".to_string());
     }
     if let Some(n) = value.as_i64() {
         if n >= 0 {
-            return Ok(n as u32);
+            return u32::try_from(n).map_err(|_| "session_id out of range".to_string());
         }
     }
     if let Some(s) = value.as_str() {
         if let Ok(n) = s.trim().parse::<i64>() {
             if n >= 0 {
-                return Ok(n as u32);
+                return u32::try_from(n).map_err(|_| "session_id out of range".to_string());
             }
         }
     }

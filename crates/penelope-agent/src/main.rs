@@ -102,6 +102,12 @@ impl Messenger {
     }
 
     fn encode(kind: u8, data: &[u8]) -> Vec<u8> {
+        // 5a: guard the u16 cast - an over-max frame used to wrap and
+        // corrupt the stream.
+        assert!(
+            data.len() < MAX_PAYLOAD + 1,
+            "frame payload exceeds MAX_PAYLOAD"
+        );
         let len = (1 + data.len()) as u16;
         let mut out = Vec::with_capacity(2 + len as usize);
         out.extend_from_slice(&len.to_be_bytes());
@@ -204,6 +210,11 @@ impl ExecProc {
                 None
             }
             0 => unsafe {
+                // 5e: SIG_IGN was set in the agent; restore defaults so the
+                // exec'd process can wait() on its own children.
+                libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 libc::dup2(in_r, 0);
                 libc::dup2(out_w, 1);
                 libc::dup2(err_w, 2);
@@ -662,16 +673,22 @@ fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Resu
             }
         }
         let sock_fd = sock.raw_fd();
-        let mut fds: Vec<(RawFd, u16)> = vec![(sock_fd, 0), (master, 1)];
+        let want_sock_write = !out.is_empty();
+        let mut fds: Vec<(RawFd, u16)> =
+            vec![(sock_fd, if want_sock_write { 1 } else { 0 }), (master, 1)];
         for p in &procs {
             fds.push((p.stdout_fd, 2));
             fds.push((p.stderr_fd, 3));
         }
         let mut pollfds: Vec<libc::pollfd> = fds
             .iter()
-            .map(|(fd, _)| libc::pollfd {
+            .map(|(fd, kind)| libc::pollfd {
                 fd: *fd,
-                events: libc::POLLIN,
+                events: if *kind == 0 && want_sock_write {
+                    libc::POLLIN | libc::POLLOUT
+                } else {
+                    libc::POLLIN
+                },
                 revents: 0,
             })
             .collect();
@@ -680,7 +697,16 @@ fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Resu
             continue;
         }
         for pfd in &pollfds {
-            if pfd.revents & libc::POLLIN == 0 {
+            // 5b: POLLERR/POLLHUP are not fatal by themselves (the read
+            // below drains the socket or the pty); skip only when there is
+            // nothing readable or writable to act on.
+            let has_pollin = pfd.revents & libc::POLLIN != 0;
+            let has_pollout = pfd.revents & libc::POLLOUT != 0;
+            let has_err = pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0;
+            if !has_pollin && !has_pollout && !has_err {
+                continue;
+            }
+            if !has_pollin && !has_err {
                 continue;
             }
             if pfd.fd == sock_fd {

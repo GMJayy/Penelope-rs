@@ -220,6 +220,13 @@ pub fn random_token(bytes: usize) -> Result<String> {
 /// Linux processes, so capture it once before the worker pool spawns.
 static LOCAL_OFFSET: std::sync::OnceLock<Option<time::UtcOffset>> = std::sync::OnceLock::new();
 
+/// Capture the local UTC offset ONCE, before any worker threads spawn
+/// (`current_local_offset` is indeterminate on multithreaded Linux).
+/// Called from main() at startup.
+pub fn init_local_offset() {
+    let _ = LOCAL_OFFSET.get_or_init(|| time::UtcOffset::current_local_offset().ok());
+}
+
 fn local_offset() -> time::UtcOffset {
     LOCAL_OFFSET
         .get_or_init(|| time::UtcOffset::current_local_offset().ok())

@@ -11,6 +11,8 @@ use penelope_core::{net, platform, VERSION};
 
 fn main() -> ExitCode {
     platform::install_panic_hook();
+    // R5: capture the local timezone before any threads exist.
+    penelope_core::util::init_local_offset();
     #[cfg(unix)]
     unsafe {
         nix::libc::umask(0o007);

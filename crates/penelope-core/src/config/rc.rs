@@ -150,7 +150,8 @@ fn strip_inline_comment(value: &str) -> &str {
             continue;
         }
         match ch {
-            '\\' if in_double => escaped = true,
+            // Escape works in both quote styles (sync with config/set.rs).
+            '\\' if in_single || in_double => escaped = true,
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '#' if !in_single && !in_double => return value[..idx].trim_end(),
@@ -160,6 +161,7 @@ fn strip_inline_comment(value: &str) -> &str {
     value
 }
 
+#[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
     use super::*;

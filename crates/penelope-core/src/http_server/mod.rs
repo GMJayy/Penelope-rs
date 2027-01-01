@@ -846,8 +846,15 @@ fn handle_upload(req: &Request, upload_dir: &Path, _prefix: &str) -> Result<Vec<
     {
         let boundary = content_type
             .split(';')
-            .filter_map(|part| part.trim().strip_prefix("boundary="))
-            .map(|b| b.trim_matches('"').to_string())
+            .filter_map(|part| {
+                let part = part.trim();
+                let (k, v) = part.split_once('=')?;
+                if k.eq_ignore_ascii_case("boundary") {
+                    Some(v.trim_matches('"').to_string())
+                } else {
+                    None
+                }
+            })
             .next()
             .ok_or_else(|| Error::Transfer("missing multipart boundary".to_string()))?;
         let parts = split_multipart(&req.body, &boundary);
@@ -881,8 +888,10 @@ fn handle_upload(req: &Request, upload_dir: &Path, _prefix: &str) -> Result<Vec<
 fn extract_filename(disposition: &str) -> Option<String> {
     for part in disposition.split(';') {
         let trimmed = part.trim();
-        if let Some(name) = trimmed.strip_prefix("filename=") {
-            return Some(name.trim_matches('"').to_string());
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.eq_ignore_ascii_case("filename") {
+                return Some(v.trim_matches('"').to_string());
+            }
         }
     }
     None

@@ -289,6 +289,10 @@ def _sha(data):
 
 # PBKDF2-HMAC-SHA256, 64 output bytes: ENC_KEY || MAC_KEY (must match host).
 # PASS and SALT are bytes already (no .encode()).
+# C7: pbkdf2_hmac needs Python 2.7.8+/3.4+; fail loudly on older runtimes.
+if not hasattr(hashlib, 'pbkdf2_hmac'):
+    sys.stderr.write('penelope agent encryption requires Python 2.7.8+ or 3.4+\n')
+    os._exit(3)
 SALT = {salt_literal}
 PASS = {pass_literal}
 _derived = hashlib.pbkdf2_hmac('sha256', PASS, SALT, 100000, 64)
@@ -528,7 +532,7 @@ print(hashlib.pbkdf2_hmac('sha256', b'pw', b'salt-salt-16b!!', 100000, 64).hex()
         // SALT/PASS are defined BEFORE the derivation that uses them.
         let salt_pos = src.find("SALT = b'salt'").expect("salt def");
         let pass_pos = src.find("PASS = b'pass'").expect("pass def");
-        let kdf_pos = src.find("pbkdf2_hmac").expect("kdf");
+        let kdf_pos = src.find("_derived = hashlib.pbkdf2_hmac").expect("kdf");
         assert!(
             salt_pos < kdf_pos && pass_pos < kdf_pos,
             "SALT/PASS must precede the KDF"

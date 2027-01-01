@@ -887,7 +887,9 @@ impl Session {
                     if payload.is_empty() {
                         self.portfwd_streams.remove(&stream_num);
                         if !is_err {
-                            app.close_portfwd_conn(conn_id);
+                            // Half-close: mark remote EOF; the conn closes
+                            // once its outbuf drains (App helper decides).
+                            app.portfwd_remote_eof(conn_id);
                         }
                     } else if is_err {
                         // Relay errors go to the operator log, not the tunnel.

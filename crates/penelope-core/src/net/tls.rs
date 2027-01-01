@@ -164,14 +164,18 @@ impl Transport {
         loop {
             match conn.reader().read(buf) {
                 Ok(0) => {
-                    // Need more TLS records from the wire.
+                    // Need more TLS records from the wire. Flush pending
+                    // records opportunistically but NEVER let a full send
+                    // buffer block reads (C4): read_tls still consumes peer
+                    // data/close records.
                     if conn.wants_write() {
-                        match conn.write_tls(&mut self.sock) {
-                            Ok(_) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                return Err(e);
+                        while conn.wants_write() {
+                            match conn.write_tls(&mut self.sock) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) => return Err(e),
                             }
-                            Err(e) => return Err(e),
                         }
                     }
                     match conn.read_tls(&mut self.sock) {

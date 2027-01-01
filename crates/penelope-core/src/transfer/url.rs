@@ -74,17 +74,18 @@ fn filename_from_url(url: &str) -> String {
 /// Build a ureq agent with the user agent, timeout and an explicit proxy
 /// from `options.proxy` — never mutating the process environment (set_var
 /// on a multithreaded process is UB in Rust 2024).
-fn build_agent(options: &Options, timeout: Duration) -> ureq::Agent {
+fn build_agent(options: &Options, timeout: Duration) -> Result<ureq::Agent> {
     let builder = ureq::AgentBuilder::new()
         .user_agent(&options.useragent)
         .timeout(timeout);
     if options.proxy.is_empty() {
-        builder.build()
+        Ok(builder.build())
     } else {
-        match ureq::Proxy::new(&options.proxy) {
-            Ok(proxy) => builder.proxy(proxy).build(),
-            Err(_) => builder.build(),
-        }
+        // C2: a malformed proxy must FAIL loudly, not silently leak traffic
+        // around the configured proxy.
+        let proxy = ureq::Proxy::new(&options.proxy)
+            .map_err(|e| Error::Http(format!("invalid proxy '{}': {}", options.proxy, e)))?;
+        Ok(builder.proxy(proxy).build())
     }
 }
 
@@ -101,7 +102,7 @@ pub fn fetch_url(url: &str, options: &Options) -> Result<Downloaded> {
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return Err(Error::Http(format!("unsupported URL scheme: {url}")));
     }
-    let agent = build_agent(options, Duration::from_secs(options.timeout_short.max(1)));
+    let agent = build_agent(options, Duration::from_secs(options.timeout_short.max(1)))?;
     let response = agent
         .get(&processed)
         .call()
@@ -258,7 +259,7 @@ fn ftp_download(url: &str) -> Result<(String, Vec<u8>)> {
 /// Check a URL health with a HEAD request (used by `--check-urls`).
 pub fn probe_url(url: &str, options: &Options) -> std::result::Result<u16, String> {
     let processed = preprocess_url(url);
-    let agent = build_agent(options, Duration::from_secs(8));
+    let agent = build_agent(options, Duration::from_secs(8)).map_err(|e| e.to_string())?;
     match agent.head(&processed).call() {
         Ok(resp) => Ok(resp.status()),
         Err(ureq::Error::Status(code, _)) => Ok(code),

@@ -30,16 +30,16 @@ pub fn extract_download(
     windows: bool,
     items: &[String],
 ) -> Result<Vec<PathBuf>> {
-    // 4.5: reject oversize payloads BEFORE allocating the decoded copies
-    // (base64 is 4/3 of the binary size).
-    if base64_text.len() > MAX_UPLOAD_TOTAL * 4 {
+    // 3.2.8: reject oversize payloads BEFORE allocating the decoded copies.
+    // base64 is 4/3 of the binary size; both limits match MAX_UPLOAD_TOTAL.
+    if base64_text.len() > MAX_UPLOAD_TOTAL / 3 * 4 {
         return Err(Error::Transfer("download exceeds size limit".to_string()));
     }
     let data = decode_base64(base64_text)?;
     if data.is_empty() {
         return Err(Error::Transfer("target returned no data".to_string()));
     }
-    if data.len() > MAX_UPLOAD_TOTAL * 2 {
+    if data.len() > MAX_UPLOAD_TOTAL {
         return Err(Error::Transfer("download exceeds size limit".to_string()));
     }
     std::fs::create_dir_all(dest)?;

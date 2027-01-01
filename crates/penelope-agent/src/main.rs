@@ -154,10 +154,13 @@ impl Messenger {
         if drain_to > 0 {
             self.buf.drain(..drain_to);
         }
-        // Defensive bound: no frame and no pending candidate in a huge
-        // buffer means garbage.
-        if frames.is_empty() && wait_from.is_none() && self.buf.len() > 1024 * 1024 {
-            self.buf.clear();
+        // R4: a garbage prefix that mimics a valid incomplete header must
+        // not grow the buffer unbounded. A legit frame is at most
+        // MAX_PAYLOAD + 2 bytes, so cap the pending buffer at 4x that and
+        // shift one byte to resync when exceeded.
+        const MAX_PENDING: usize = (MAX_PAYLOAD + 2) * 4;
+        if frames.is_empty() && self.buf.len() > MAX_PENDING {
+            self.buf.remove(0);
         }
         frames
     }
@@ -238,9 +241,13 @@ impl ExecProc {
         }
     }
 
-    fn close_stdin(&self) {
-        unsafe {
-            libc::close(self.stdin_fd);
+    fn close_stdin(&mut self) {
+        if self.stdin_fd >= 0 {
+            unsafe {
+                libc::close(self.stdin_fd);
+            }
+            // C9: mark closed so Drop never double-closes.
+            self.stdin_fd = -1;
         }
     }
 }
@@ -684,16 +691,29 @@ fn run(host: &str, port: u16, key: Option<&str>, salt: &[u8], tls: bool) -> Resu
                         }
                     }
                 } else {
-                    // EOF on this pipe: close the fd and mark it -1.
+                    // EOF on this pipe: close the fd, mark -1, and tell the
+                    // host with an empty STREAM frame (C3 - otherwise the
+                    // host job waits until timeout).
                     unsafe {
                         libc::close(pfd.fd);
                     }
-                    for p in procs.iter_mut() {
-                        if p.stdout_fd == pfd.fd {
+                    for (proc_i, p) in procs.iter_mut().enumerate() {
+                        let eof_id = if p.stdout_fd == pfd.fd {
                             p.stdout_fd = -1;
-                        }
-                        if p.stderr_fd == pfd.fd {
+                            proc_streams.get(proc_i).map(|(_, o, _)| *o)
+                        } else if p.stderr_fd == pfd.fd {
                             p.stderr_fd = -1;
+                            proc_streams.get(proc_i).map(|(_, _, e)| *e)
+                        } else {
+                            None
+                        };
+                        if let Some(id) = eof_id {
+                            let mut frame = Vec::with_capacity(STREAM_BYTES);
+                            frame.extend_from_slice(&id);
+                            out.extend_from_slice(&wire(
+                                &cipher,
+                                Messenger::encode(TYPE_STREAM, &frame),
+                            ));
                         }
                     }
                 }

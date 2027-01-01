@@ -105,6 +105,8 @@ impl McpConnection {
             400 => "Bad Request",
             401 => "Unauthorized",
             405 => "Method Not Allowed",
+            413 => "Payload Too Large",
+            500 => "Internal Server Error",
             _ => "OK",
         };
         let headers = if json_body.is_some() {
@@ -566,13 +568,17 @@ impl App {
         };
         let text = message.to_string();
         conn.busy = false;
+        // The response is terminal for this request: mark closing in BOTH
+        // branches, otherwise a successful enqueue leaves the connection
+        // registered READABLE|WRITABLE with an empty outbuf and the event
+        // loop spins at 100% CPU.
         if !conn.enqueue_http(200, Some(&text)) {
-            // Response too large for the queue: never leave the client hung.
-            conn.busy = false;
             conn.closing = true;
             let _ = conn.enqueue_http(500, Some("{\"error\":\"response too large\"}"));
             self.logger
                 .error("MCP response exceeded the output queue; sending 500");
+        } else {
+            conn.closing = true;
         }
         if !conn.flush_out() {
             conn.closing = true;

@@ -103,6 +103,8 @@ pub struct PortFwdConn {
     pub socket: TcpStream,
     /// Poll token of this connection (from alloc_token).
     pub token: Token,
+    /// READABLE removed while the session outbuf drains (R3 re-arm).
+    pub throttled: bool,
     /// Forwarding id this connection belongs to.
     pub fwd_id: u32,
     /// Session serving this connection.
@@ -417,7 +419,14 @@ impl App {
             let host_s = translated.clone();
             self.pending_listeners += 1;
             let submitted = self.worker.submit(move || {
-                let resolved = crate::net::resolve_addr(&host_s, port);
+                // Resolve inside catch_unwind so a panic still produces the
+                // accounting callback (pending_listeners never leaks).
+                let resolved = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::net::resolve_addr(&host_s, port)
+                })) {
+                    Ok(r) => r,
+                    Err(_) => Err(Error::Net("DNS resolve panicked".to_string())),
+                };
                 Box::new(move |app: &mut App| {
                     app.pending_listeners = app.pending_listeners.saturating_sub(1);
                     match resolved {
@@ -444,14 +453,24 @@ impl App {
         let id = self.next_listener_id;
         self.next_listener_id += 1;
         let token = self.alloc_token(TokenKind::Listener(id));
-        let mut listener = Listener::bind(id, token, &translated, port, jump, tls)?;
+        let bind_result = Listener::bind(id, token, &translated, port, jump, tls);
+        let mut listener = match bind_result {
+            Ok(l) => l,
+            Err(e) => {
+                self.tokens.remove(&token.0);
+                return Err(e);
+            }
+        };
         if let Ok(addr) = listener.socket.local_addr() {
             listener.port = addr.port();
         }
         self.poll
             .registry()
             .register(&mut listener.socket, token, Interest::READABLE)
-            .map_err(|e| Error::Net(format!("poll register failed: {e}")))?;
+            .map_err(|e| {
+                self.tokens.remove(&token.0);
+                Error::Net(format!("poll register failed: {e}"))
+            })?;
         self.logger
             .info(&crate::net::listener_banner(&listener, &ifaces));
         if self.options.payloads {
@@ -838,21 +857,17 @@ impl App {
     /// Length of the leading complete UTF-8 portion of `bytes`.
     #[cfg(unix)]
     fn utf8_complete_len(bytes: &[u8]) -> usize {
-        // Trust std: valid_up_to gives the exact complete boundary.
+        // Trust std: valid_up_to gives the complete boundary and error_len
+        // distinguishes an incomplete tail (hold it) from an invalid
+        // sequence (consume it so the input never wedges).
         match std::str::from_utf8(bytes) {
             Ok(_) => bytes.len(),
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if valid > 0 {
-                    // Hold back at most one partial character; if the valid
-                    // region ends inside a new sequence, stop there.
-                    valid
-                } else if bytes.len() < 4 {
-                    0
-                } else {
-                    bytes.len()
-                }
-            }
+            Err(e) => match e.error_len() {
+                // Incomplete sequence at the tail: hold the valid prefix.
+                None => e.valid_up_to(),
+                // Invalid bytes: consume them up to the boundary.
+                Some(k) => e.valid_up_to() + k,
+            },
         }
     }
 
@@ -1506,13 +1521,20 @@ impl App {
                 session.on_readable(self);
             }
             if writable && !session.closed {
-                let _ = session.socket.flush_tls();
+                // C4: non-WouldBlock flush errors (EPIPE/ECONNRESET) mean
+                // the session is dead - mark it instead of leaking it.
+                if let Err(e) = session.socket.flush_tls() {
+                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                        session.closed = true;
+                    }
+                }
                 session.flush_outbuf();
             }
             if !session.closed {
                 session.pump_upload_stream();
             }
             self.put_session(id, session);
+            self.resume_portfwd_throttle(id);
         }
     }
 
@@ -1930,6 +1952,7 @@ impl App {
                 PortFwdConn {
                     socket,
                     token,
+                    throttled: false,
                     fwd_id: fwd.id,
                     session_id,
                     stdin_id,
@@ -1972,13 +1995,22 @@ impl App {
     /// Close a local client connection: clean the session's stream mappings
     /// and signal EOF to the target so the relay exits.
     pub fn close_portfwd_conn(&mut self, conn_id: u64) {
-        if let Some(mut conn) = self.portfwd_conns.remove(&conn_id) {
+        let existing = self.portfwd_conns.remove(&conn_id);
+        // C6: clean the stream mapping in EVERY session - the conn may
+        // already be gone (EOF raced a close), leaving stderr entries.
+        for sid in self.sessions.keys().copied().collect::<Vec<u32>>() {
+            self.with_session(sid, |_, session| {
+                session
+                    .portfwd_streams
+                    .retain(|_, (cid, _)| *cid != conn_id);
+            });
+        }
+        if let Some(mut conn) = existing {
             let _ = self.poll.registry().deregister(&mut conn.socket);
             self.tokens
                 .retain(|_, k| !matches!(k, TokenKind::PortFwdConn(id) if *id == conn_id));
             let session_id = conn.session_id;
             let stdin_id = conn.stdin_id;
-            let outbuf_drained = conn.outbuf.is_empty();
             drop(conn);
             self.with_session(session_id, |_, session| {
                 session
@@ -1988,7 +2020,6 @@ impl App {
                     session.send_tlv_frame(&frame);
                 }
             });
-            let _ = outbuf_drained;
         }
     }
 
@@ -2013,32 +2044,32 @@ impl App {
                 };
                 match outcome {
                     Ok((0, _data)) => {
-                        // Client closed: EOF (empty stream frame) to target.
-                        self.with_session(session_id, |_, session| {
-                            if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &[]) {
-                                session.send_tlv_frame(&frame);
-                            }
-                        });
+                        // Client closed: EOF is sent by close_portfwd_conn
+                        // (single EOF site, R9).
                         self.close_portfwd_conn(conn_id);
                         return;
                     }
-                    Ok((_, data)) => {
+                    Ok((n, data)) => {
+                        // R1: forward ONLY the bytes actually read; the tail
+                        // of buf is stale/zero padding.
+                        let data = &data[..n];
                         self.with_session(session_id, |_, session| {
-                            if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, &data)
-                            {
+                            if let Ok(frame) = crate::pty::messenger::stream_frame(stdin_id, data) {
                                 session.send_tlv_frame(&frame);
                             }
                         });
-                        // Backpressure: session outbuf too large -> stop
-                        // reading until it drains (readable interest remains,
-                        // the next event resumes).
+                        // Backpressure: session outbuf too large -> drop
+                        // READABLE until it drains (R3: keep WRITABLE so
+                        // target->client data still flows out and re-arm in
+                        // dispatch_session when the session drains).
                         let congested = self
                             .sessions
                             .get(&session_id)
                             .map(|s| s.outbuf.len() > MAX_PORTFWD_BACKPRESSURE)
                             .unwrap_or(false);
                         if congested {
-                            break;
+                            self.throttle_portfwd(conn_id);
+                            return;
                         }
                         // Single-shot non-blocking reads also end when the
                         // socket would block; loop detects that via WouldBlock.
@@ -2063,7 +2094,12 @@ impl App {
             if let Some(conn) = self.portfwd_conns.get_mut(&conn_id) {
                 while !conn.outbuf.is_empty() {
                     match conn.socket.write(&conn.outbuf) {
-                        Ok(0) => break,
+                        // C5: WriteZero with pending data is fatal; leaving
+                        // WRITABLE registered would spin.
+                        Ok(0) => {
+                            closed = true;
+                            break;
+                        }
                         Ok(n) => {
                             conn.outbuf.drain(..n);
                         }
@@ -2099,11 +2135,15 @@ impl App {
         let Some(conn) = self.portfwd_conns.get_mut(&conn_id) else {
             return;
         };
-        if conn.write_interest == enable {
+        if conn.write_interest == enable && !conn.throttled {
             return;
         }
         let token = conn.token;
-        let interest = if enable {
+        let interest = if conn.throttled {
+            // Paused: WRITABLE only (target->client still drains; session
+            // drain re-arms READABLE via resume_portfwd_throttle).
+            Interest::WRITABLE
+        } else if enable {
             Interest::READABLE | Interest::WRITABLE
         } else {
             Interest::READABLE
@@ -2115,6 +2155,67 @@ impl App {
             .is_ok()
         {
             conn.write_interest = enable;
+        }
+    }
+
+    /// Target relay sent EOF: honor half-close by keeping the connection
+    /// until its outbuf drains (flushing remote data to the client).
+    pub fn portfwd_remote_eof(&mut self, conn_id: u64) {
+        // Read-only inspection first; close_portfwd_conn removes the conn
+        // itself (dropping the &mut borrow would be a no-op on a reference).
+        let should_close = match self.portfwd_conns.get_mut(&conn_id) {
+            Some(conn) => {
+                conn.remote_closed = true;
+                conn.outbuf.is_empty()
+            }
+            None => false,
+        };
+        if should_close {
+            self.close_portfwd_conn(conn_id);
+        }
+    }
+
+    /// Pause READABLE for a portfwd connection while the session drains.
+    fn throttle_portfwd(&mut self, conn_id: u64) {
+        let Some(conn) = self.portfwd_conns.get_mut(&conn_id) else {
+            return;
+        };
+        conn.throttled = true;
+        let token = conn.token;
+        let interest = Interest::WRITABLE;
+        let _ = self
+            .poll
+            .registry()
+            .reregister(&mut conn.socket, token, interest);
+    }
+
+    /// Re-arm READABLE for throttled portfwd connections of a session once
+    /// its outbuf is below the backpressure threshold (R3).
+    fn resume_portfwd_throttle(&mut self, session_id: u32) {
+        let ok = self
+            .sessions
+            .get(&session_id)
+            .map(|s| s.outbuf.len() < MAX_PORTFWD_BACKPRESSURE)
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let ids: Vec<u64> = self
+            .portfwd_conns
+            .iter()
+            .filter(|(_, c)| c.session_id == session_id && c.throttled)
+            .map(|(id, _)| *id)
+            .collect();
+        for conn_id in ids {
+            if let Some(conn) = self.portfwd_conns.get_mut(&conn_id) {
+                conn.throttled = false;
+                let token = conn.token;
+                let interest = Interest::READABLE | Interest::WRITABLE;
+                let _ = self
+                    .poll
+                    .registry()
+                    .reregister(&mut conn.socket, token, interest);
+            }
         }
     }
 

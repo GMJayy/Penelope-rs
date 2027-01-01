@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use mio::net::TcpListener;
 use mio::{Interest, Token};
@@ -18,6 +19,10 @@ use crate::util::{color, paint, render_table, size_str, unix_seconds};
 pub const MAX_REQUEST_BODY: usize = 512 * 1024 * 1024;
 /// Maximum request header bytes (64 KiB).
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum concurrent connections per file server (Slowloris cap).
+const MAX_CONNS_PER_SERVER: usize = 64;
+/// Idle-connection reaper threshold.
+pub(crate) const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// File streaming chunk size (64 KiB).
 const FILE_CHUNK: usize = 64 * 1024;
 /// Maximum output buffer before pausing writes (2 MiB).
@@ -119,6 +124,8 @@ enum ConnState {
 /// One HTTP connection.
 pub struct HttpConnection {
     server_id: u32,
+    /// Last activity instant, for the idle-connection reaper (Slowloris).
+    pub(crate) last_activity: Instant,
     stream: mio::net::TcpStream,
     token: Token,
     inbuf: Vec<u8>,
@@ -126,6 +133,8 @@ pub struct HttpConnection {
     state: ConnState,
     peer: SocketAddr,
     write_interest: bool,
+    /// Peer sent FIN while we were still writing; keep writing, then close.
+    peer_eof: bool,
 }
 
 /// Parsed HTTP request.
@@ -136,6 +145,10 @@ struct Request {
     body: Vec<u8>,
     /// Content-Length exceeded MAX_REQUEST_BODY (answer with 413).
     too_large: bool,
+    /// Transfer-Encoding other than identity (answer with 501).
+    chunked: bool,
+    /// Headers themselves exceeded MAX_HEADER_BYTES (answer with 400).
+    headers_too_large: bool,
 }
 
 impl Request {
@@ -148,11 +161,45 @@ impl Request {
 }
 
 impl App {
-    /// Stop a running file server and drop its token registration.
+    /// Close idle HTTP file-server connections (Slowloris reaper). Runs on
+    /// the event loop each step; called from App::step.
+    pub(crate) fn reap_idle_http_conns(&mut self) {
+        let now = Instant::now();
+        let dead: Vec<u64> = self
+            .http_conns
+            .iter()
+            .filter(|(_, c)| now.duration_since(c.last_activity) > HTTP_IDLE_TIMEOUT)
+            .map(|(cid, _)| *cid)
+            .collect();
+        for conn_id in dead {
+            if let Some(mut conn) = self.http_conns.remove(&conn_id) {
+                let _ = self.poll.registry().deregister(&mut conn.stream);
+                self.tokens
+                    .retain(|_, k| !matches!(k, TokenKind::HttpConn(cid) if *cid == conn_id));
+            }
+        }
+    }
+
+    /// Stop a running file server and drop its token registration. Active
+    /// client connections of this server are closed too (they used to leak
+    /// in the map until process exit).
     pub fn stop_file_server(&mut self, id: u32) {
         if let Some(server) = self.fileservers.remove(&id) {
             self.tokens.remove(&server.token.0);
             drop(server);
+            let conn_ids: Vec<u64> = self
+                .http_conns
+                .iter()
+                .filter(|(_, c)| c.server_id == id)
+                .map(|(cid, _)| *cid)
+                .collect();
+            for conn_id in conn_ids {
+                if let Some(mut conn) = self.http_conns.remove(&conn_id) {
+                    let _ = self.poll.registry().deregister(&mut conn.stream);
+                    self.tokens
+                        .retain(|_, k| !matches!(k, TokenKind::HttpConn(cid) if *cid == conn_id));
+                }
+            }
             self.logger.info(&format!("Fileserver #{} stopped", id));
         }
     }
@@ -289,7 +336,21 @@ impl App {
                 }
             }
         }
+        let active_conns = self
+            .http_conns
+            .values()
+            .filter(|c| c.server_id == server_id)
+            .count();
+        let mut slot_left = MAX_CONNS_PER_SERVER.saturating_sub(active_conns);
         for (mut stream, peer) in accepted {
+            if slot_left == 0 {
+                // Connection cap (Slowloris): reject politely and close.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            slot_left -= 1;
             let conn_id = self.next_conn_id;
             self.next_conn_id += 1;
             let token = self.alloc_token(TokenKind::HttpConn(conn_id));
@@ -312,6 +373,8 @@ impl App {
                     state: ConnState::Reading,
                     peer,
                     write_interest: false,
+                    last_activity: Instant::now(),
+                    peer_eof: false,
                 },
             );
         }
@@ -323,10 +386,20 @@ impl App {
             return;
         };
         if readable {
-            conn.on_readable(self);
+            // Half-close safety (2.6): draining reads while WRITING used to
+            // mark the conn Closing on client FIN, truncating the in-flight
+            // response. Discard peer bytes while writing; EOF only sets a
+            // flag - the response still completes, then the conn closes.
+            if matches!(conn.state, ConnState::Reading) {
+                conn.last_activity = Instant::now();
+                conn.on_readable(self);
+            } else {
+                conn.discard_readable();
+            }
         }
         if writable && !conn.is_closed() {
             conn.flush(self);
+            conn.last_activity = Instant::now();
         }
         if conn.is_closed() {
             let _ = self.poll.registry().deregister(&mut conn.stream);
@@ -362,6 +435,28 @@ impl HttpConnection {
         matches!(self.state, ConnState::Closing)
     }
 
+    /// Drain and discard peer bytes while a response is being written.
+    /// EOF is tolerated (peer_eof) without truncating the in-flight
+    /// response; the connection closes when the outbuf drains.
+    fn discard_readable(&mut self) {
+        let mut buf = [0u8; 16384];
+        loop {
+            match self.stream.read(&mut buf) {
+                Ok(0) => {
+                    self.peer_eof = true;
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(_) => {
+                    // Hard read error while writing: nothing to send to.
+                    self.state = ConnState::Closing;
+                    return;
+                }
+            }
+        }
+    }
+
     fn on_readable(&mut self, app: &mut App) {
         let mut buf = [0u8; 16384];
         loop {
@@ -394,8 +489,16 @@ impl HttpConnection {
     }
 
     fn handle_request(&mut self, app: &mut App, req: Request) {
+        if req.headers_too_large {
+            self.send_error(400, "Headers Too Large");
+            return;
+        }
         if req.too_large {
             self.send_error(413, "Payload Too Large");
+            return;
+        }
+        if req.chunked {
+            self.send_error(501, "Chunked Encoding Not Supported");
             return;
         }
         let Some(server) = app.fileservers.get(&self.server_id).map(|s| {
@@ -652,6 +755,20 @@ fn reason_phrase(status: u16) -> &'static str {
 
 fn parse_request(inbuf: &mut Vec<u8>) -> Option<Request> {
     let header_end = find_header_end(inbuf)?;
+    // Slowloris guard: oversized HEADERS get an explicit 400 instead of a
+    // silent buffer clear that left the client hanging forever.
+    if header_end > MAX_HEADER_BYTES {
+        inbuf.clear();
+        return Some(Request {
+            method: String::new(),
+            path: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            too_large: false,
+            chunked: false,
+            headers_too_large: true,
+        });
+    }
     let header_bytes = &inbuf[..header_end];
     let header_text = String::from_utf8_lossy(header_bytes).into_owned();
     let mut lines = header_text.split("\r\n");
@@ -665,6 +782,12 @@ fn parse_request(inbuf: &mut Vec<u8>) -> Option<Request> {
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
+    // Chunked transfer is not supported: flag it for a 501 response.
+    let chunked = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
+        .map(|(_, v)| !v.eq_ignore_ascii_case("identity"))
+        .unwrap_or(false);
     let content_length = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
@@ -678,6 +801,8 @@ fn parse_request(inbuf: &mut Vec<u8>) -> Option<Request> {
             headers,
             body: Vec::new(),
             too_large: true,
+            chunked,
+            headers_too_large: false,
         });
     }
     let body_start = header_end.checked_add(4)?;
@@ -693,6 +818,8 @@ fn parse_request(inbuf: &mut Vec<u8>) -> Option<Request> {
         headers,
         body,
         too_large: false,
+        chunked,
+        headers_too_large: false,
     })
 }
 
@@ -972,6 +1099,27 @@ pub fn port_arg(value: Option<u16>, default_port: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chunked_request_is_flagged() {
+        let mut buf =
+            b"POST /u HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .to_vec();
+        let req = parse_request(&mut buf).expect("req");
+        assert!(req.chunked, "chunked must be flagged for a 501 response");
+    }
+
+    #[test]
+    fn oversized_headers_get_400_marker() {
+        let mut buf = b"GET / HTTP/1.1\r\n".to_vec();
+        buf.extend(vec![b'X'; MAX_HEADER_BYTES + 16]);
+        buf.extend_from_slice(b"\r\n\r\n");
+        let req = parse_request(&mut buf).expect("marker req");
+        assert!(
+            req.headers_too_large,
+            "oversized headers must produce the 400 marker"
+        );
+    }
+
     use super::*;
 
     #[test]

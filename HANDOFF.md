@@ -244,9 +244,14 @@ in its OWN chat session with a re-audit before the next (batching produced
 regressions four rounds in a row).
 
 Done:
-- Item 1 of 5 high (HTTP server hardening, d1589e7): header cap 400,
-  chunked 501, idle reaper 60s, 64-conn cap 503, half-close safe writing,
-  stop_file_server connection cleanup, body move instead of copy.
+- Item 1 of 5 high (HTTP server hardening, d1589e7) + post-hardening
+  audit fixes (d4b09fd): header cap 400 (INCLUDING unterminated header
+  floods - the terminator-only check let 512 MiB inbufs through),
+  chunked 501, idle reaper 60s, 64-conn cap 503, half-close safe
+  writing, stop_file_server connection cleanup, body move instead of
+  copy, listener_mode exit requires sessions.is_empty() (stopping the
+  last listener used to kill live sessions), GUID-based Windows zip
+  temp name.
 
 Remaining order (audit doc "Belum Tersentuh" + partials):
 1. mcp/mod.rs: token leak in mcp_send_jsonrpc close path, parse_session_id

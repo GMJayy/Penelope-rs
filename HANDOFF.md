@@ -236,6 +236,33 @@ App::ask blocking redesign, portfwd AF_INET, python agent details, log
 sanitizer, py_string done, rc TOCTOU, basedir setter, terminal CSI,
 completions, cmd_payloads/dir, open.rs, low items, perf section).
 
+
+## Untouched-list burn-down (single fix per chat, no batching)
+
+Process change agreed with the owner: each remaining untouched item is fixed
+in its OWN chat session with a re-audit before the next (batching produced
+regressions four rounds in a row).
+
+Done:
+- Item 1 of 5 high (HTTP server hardening, d1589e7): header cap 400,
+  chunked 501, idle reaper 60s, 64-conn cap 503, half-close safe writing,
+  stop_file_server connection cleanup, body move instead of copy.
+
+Remaining order (audit doc "Belum Tersentuh" + partials):
+1. mcp/mod.rs: token leak in mcp_send_jsonrpc close path, parse_session_id
+   u32 truncation, mcp.json atomic write + symlink check
+2. session/mod.rs: run_standalone_extract injection, upload amplification,
+   DownloadStream spool streaming (no fs::read/leak), WinFetch cleanup,
+   finalize error reporting
+3. transfer/url.rs: FTP scheme case, CRLF injection, data timeout
+4. penelope-agent: SIG_IGN inheritance, POLLHUP/POLLERR/POLLOUT, short
+   writes, MAX_PAYLOAD cast validation, pipe_pair/openpty fd leaks,
+   ExecProc EAGAIN residue
+5. medium items 6-14 (portfwd AF_INET, python agent details, log
+   sanitizer, rc TOCTOU, basedir setter, terminal CSI, completions,
+   cmd_payloads/dir, open.rs)
+6. low items 15-18 + partials 2.1 list
+
 ## Testing rules
 
 - Integration tests live in `crates/penelope-core/tests/integration.rs` and

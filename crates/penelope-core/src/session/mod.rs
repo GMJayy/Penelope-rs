@@ -2427,8 +2427,10 @@ impl Session {
                 // host receives a single PK archive it knows how to extract.
                 let paths: Vec<String> = items.iter().map(|p| p.replace('\'', "''")).collect();
                 if items.len() > 1 {
+                    // Guid-based name: GetTempFileName would leave a 0-byte
+                    // .tmp residue on the target.
                     format!(
-                        "powershell -NoProfile -Command \"$t=[IO.Path]::GetTempFileName() + '.zip'; \
+                        "powershell -NoProfile -Command \"$t=[IO.Path]::Combine([IO.Path]::GetTempPath(), [guid]::NewGuid().ToString() + '.zip'); \
                          Compress-Archive -Path @('{}') -DestinationPath $t -Force; \
                          [Convert]::ToBase64String([IO.File]::ReadAllBytes($t)); Remove-Item $t\"",
                         paths.join("','")

@@ -1445,9 +1445,15 @@ impl App {
         self.flush_stale_escape();
         self.run_deferred_stops();
         self.reap_idle_http_conns();
-        // Listener-only mode with zero listeners left: nothing can ever
-        // arrive again - exit instead of hanging forever.
-        if self.listener_mode && self.listeners.is_empty() && self.pending_listeners == 0 {
+        // Listener-only mode with zero listeners left AND no active
+        // sessions: nothing can ever arrive again - exit instead of
+        // hanging forever. (Audit finding 1: stopping the last listener
+        // used to kill live sessions.)
+        if self.listener_mode
+            && self.listeners.is_empty()
+            && self.pending_listeners == 0
+            && self.sessions.is_empty()
+        {
             self.logger
                 .warn("No listeners remain; exiting listener mode");
             self.request_stop();

@@ -754,6 +754,21 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 fn parse_request(inbuf: &mut Vec<u8>) -> Option<Request> {
+    // Audit finding 2: the terminator check alone let inbuf grow to
+    // ~512 MiB when a client never sends \r\n\r\n. Cap headers even
+    // before the terminator arrives.
+    if find_header_end(inbuf).is_none() && inbuf.len() > MAX_HEADER_BYTES {
+        inbuf.clear();
+        return Some(Request {
+            method: String::new(),
+            path: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            too_large: false,
+            chunked: false,
+            headers_too_large: true,
+        });
+    }
     let header_end = find_header_end(inbuf)?;
     // Slowloris guard: oversized HEADERS get an explicit 400 instead of a
     // silent buffer clear that left the client hanging forever.
@@ -1106,6 +1121,19 @@ mod tests {
                 .to_vec();
         let req = parse_request(&mut buf).expect("req");
         assert!(req.chunked, "chunked must be flagged for a 501 response");
+    }
+
+    #[test]
+    fn unterminated_header_flood_gets_400_marker() {
+        // Audit finding 2: a client flooding headers WITHOUT ever sending
+        // \r\n\r\n must hit the cap too, not grow inbuf to 512 MiB.
+        let mut buf = b"GET / HTTP/1.1\r\nX-Junk: ".to_vec();
+        buf.extend(vec![b'x'; MAX_HEADER_BYTES + 16]);
+        let req = parse_request(&mut buf).expect("marker req");
+        assert!(
+            req.headers_too_large,
+            "unterminated header flood must produce the 400 marker"
+        );
     }
 
     #[test]

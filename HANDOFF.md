@@ -206,6 +206,36 @@ agent TlsClient must translate that into read_tls. Any new TLS read path
 must follow this pattern; the existing tests do not exercise a second
 read after handshake completion.
 
+
+## Fourth audit round at 918eef6 (Jan 2026) - status
+
+6 regressions from the TLS/portfwd patch batch - ALL fixed and pushed
+(49b23a0):
+
+- P1 CRITICAL: agent --tls handshake must run on a BLOCKING socket
+  (handshake + banner), non-blocking only after; read_tls on a
+  non-blocking socket fails instantly before the server answers.
+- P2: agent TlsClient::write mirrors the host Transport: Ok(n) once
+  rustls accepts the plaintext, flush every loop iteration.
+- P3: PortFwdConn.deregistered flag - re-arms must use register() after a
+  throttle deregister (reregister -> ENOENT silently kills the socket).
+- P4: stderr EOF drops only its stream entry; stdout EOF runs cleanup on
+  the session; PortFwdConn.eof_sent prevents duplicate EOF frames.
+- P5: Windows multi-file download zips via Compress-Archive.
+- P6: init_local_offset before WorkerPool::new in App::new.
+- Plus: listener-only mode exits the loop when all listeners die
+  (set_listener_mode + check in step()).
+
+CRITICAL RULE learned (4): every patch batch MUST be re-audited before
+push - four rounds in a row produced regressions (N1-N2 were mine, P1-P4
+were mine). The audit-find-fix-audit loop is the working process here.
+
+STILL OPEN: the untouched list is unchanged (HTTP server hardening, mcp
+atomic write, session injection/spool, FTP, agent signal/write details,
+App::ask blocking redesign, portfwd AF_INET, python agent details, log
+sanitizer, py_string done, rc TOCTOU, basedir setter, terminal CSI,
+completions, cmd_payloads/dir, open.rs, low items, perf section).
+
 ## Testing rules
 
 - Integration tests live in `crates/penelope-core/tests/integration.rs` and
